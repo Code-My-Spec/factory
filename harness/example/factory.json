@@ -1,30 +1,30 @@
 {
   "lines": [
-    {"name": "office", "stations": [{"name": "orders"}]},
-    {"name": "workshop", "stations": [{"name": "bench", "worker": "mechanic"}]},
-    {"name": "dispatch", "stations": [{"name": "packed"}]}
+    {"name": "design", "stations": [{"name": "backlog"}]},
+    {"name": "build", "stations": [{"name": "build", "worker": "coder"}]},
+    {"name": "release", "stations": [{"name": "dev"}]}
   ],
-  "workers": [{"name": "mechanic"}, {"name": "foreman"}],
+  "workers": [{"name": "coder"}, {"name": "project_manager"}],
   "workflows": [
-    {"name": "make", "steps": [
-      {"name": "cut", "actor": "mechanic"},
-      {"name": "measure", "actor": "gauge", "on": {"failed": "cut"}}
+    {"name": "build", "steps": [
+      {"name": "code", "actor": "coder"},
+      {"name": "test", "actor": "recipe", "on": {"failed": "code"}}
     ]},
-    {"name": "resolve", "steps": [{"name": "fix", "actor": "foreman"}]}
+    {"name": "resolve", "steps": [{"name": "fix", "actor": "project_manager"}]}
   ],
   "routings": [
-    {"kind": "wheel", "version": 1, "operations": [
-      {"at": "orders"},
-      {"at": "bench", "run": "make", "produces": ["measurements"]},
-      {"at": "packed", "produces": ["boxed"]}
+    {"kind": "story", "version": 1, "operations": [
+      {"at": "backlog"},
+      {"at": "build", "run": "build", "produces": ["sarif"]},
+      {"at": "dev", "produces": ["landed"]}
     ]},
-    {"kind": "bike", "version": 1, "operations": [
-      {"at": "orders"},
-      {"at": "bench", "run": "make", "demands": [{"parts": "boxed"}], "produces": ["measurements"]},
-      {"at": "packed", "produces": ["boxed"]}
+    {"kind": "journey", "version": 1, "operations": [
+      {"at": "backlog"},
+      {"at": "build", "run": "build", "demands": [{"parts": "landed"}], "produces": ["sarif"]},
+      {"at": "dev", "produces": ["landed"]}
     ]}
   ],
-  "hold": {"worker": "foreman", "run": "resolve"},
+  "hold": {"worker": "project_manager", "run": "resolve"},
   "hooks": {
     "perform": ["sh", "example/perform.sh"],
     "check": ["sh", "example/check.sh"],

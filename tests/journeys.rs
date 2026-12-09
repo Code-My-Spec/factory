@@ -37,7 +37,7 @@ fn step(f: &Factory, key: &str) -> String {
 }
 
 #[test]
-fn journey_1_backlog_to_done() {
+fn journey_1_backlog_to_landed() {
     let mut f = start(1);
     // One pull settles the line: one free slot pulls through every station behind it.
     let (key, run) = claim(&mut f, "loop", "dev");
@@ -120,10 +120,10 @@ fn journey_3_two_loops_one_dies() {
 #[test]
 fn journey_4_two_kinds_two_routings() {
     let mut f = start(4);
-    // Sorting takes everything, as one run; the wheel goes to drawing.
-    let got = f.pull("loop", &[("planner", 2)], &Outside);
-    assert_eq!(at(&f, "sorting"), ["i1", "i2"]);
-    assert_eq!(at(&f, "drawing"), ["s1"]);
+    // Triage takes everything, as one run; the story goes to interview.
+    let got = f.pull("loop", &[("product_manager", 2)], &Outside);
+    assert_eq!(at(&f, "triage"), ["i1", "i2"]);
+    assert_eq!(at(&f, "interview"), ["s1"]);
     let run = |key: &str| got.iter().find(|(k, _)| k == key).unwrap().1.clone();
     assert_eq!(run("i1"), run("i2"));
     assert_ne!(run("i1"), run("s1"));
@@ -131,11 +131,11 @@ fn journey_4_two_kinds_two_routings() {
     for (key, run) in &got {
         let _ = f.release(key, run);
     }
-    while !work(&mut f, "loop", &[("planner", 2), ("mechanic", 1)], &mut Outside).is_empty() {}
+    while !work(&mut f, "loop", &[("product_manager", 2), ("coder", 1)], &mut Outside).is_empty() {}
     f.pull("loop", &[], &Outside);
-    assert_eq!(at(&f, "packed"), ["i1", "i2", "s1"]);
+    assert_eq!(at(&f, "dev"), ["i1", "i2", "s1"]);
     let visited = |key: &str, station: &str| f.get(key).unwrap().evidence.iter().any(|e| e.station == station);
-    assert!(!visited("s1", "sorting") && !visited("i1", "drawing") && visited("i1", "sorting"));
+    assert!(!visited("s1", "triage") && !visited("i1", "interview") && visited("i1", "triage"));
 }
 
 #[test]
@@ -164,68 +164,68 @@ fn journey_5_a_person_runs_the_board() {
 #[test]
 fn journey_6_the_outside_world_and_another_traveler() {
     let mut f = start(6);
-    let mechanic: &[(&str, usize)] = &[("mechanic", 2)];
-    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
-    // b is after a's boxed: it does not move, however much room there is.
-    assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["a"]);
-    assert_eq!(is(&f, "b"), here("orders", State::Finished));
+    let coder: &[(&str, usize)] = &[("coder", 2)];
+    work(&mut f, "loop", &[("product_manager", 1)], &mut Outside);
+    // b is after a's landed: it does not move, however much room there is.
+    assert_eq!(work(&mut f, "loop", coder, &mut Outside), ["a"]);
+    assert_eq!(is(&f, "b"), here("backlog", State::Finished));
 
-    // Nothing works packed: a waits there for evidence.
-    assert!(work(&mut f, "loop", mechanic, &mut Outside).is_empty());
-    assert_eq!(is(&f, "a"), here("packed", State::Waiting));
-    assert_eq!(f.missing(f.get("a").unwrap()), ["boxed"]);
+    // Nothing works dev: a waits there for evidence.
+    assert!(work(&mut f, "loop", coder, &mut Outside).is_empty());
+    assert_eq!(is(&f, "a"), here("dev", State::Waiting));
+    assert_eq!(f.missing(f.get("a").unwrap()), ["landed"]);
 
-    f.record("a", None, vec![Evidence::new("boxed", DONE).pointer("label abc123")]).unwrap();
-    assert_eq!(is(&f, "a"), here("packed", State::Finished));
-    assert_eq!(work(&mut f, "loop", &[("planner", 1)], &mut Outside), ["b"]);
-    assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["b"]);
-    assert_eq!(is(&f, "a"), here("shipped", State::Waiting));
+    f.record("a", None, vec![Evidence::new("landed", DONE).pointer("commit abc123")]).unwrap();
+    assert_eq!(is(&f, "a"), here("dev", State::Finished));
+    assert_eq!(work(&mut f, "loop", &[("product_manager", 1)], &mut Outside), ["b"]);
+    assert_eq!(work(&mut f, "loop", coder, &mut Outside), ["b"]);
+    assert_eq!(is(&f, "a"), here("uat", State::Waiting));
 
     // Evidence that it is already further on moves it there; never back.
     f.pull("loop", &[], &Outside);
-    assert_eq!(is(&f, "b"), here("packed", State::Waiting));
-    f.record("b", None, vec![Evidence::new("delivered", DONE)]).unwrap();
-    assert_eq!(is(&f, "b"), here("shipped", State::Finished));
-    f.record("b", None, vec![Evidence::new("boxed", DONE)]).unwrap();
-    assert_eq!(is(&f, "b"), here("shipped", State::Finished));
+    assert_eq!(is(&f, "b"), here("dev", State::Waiting));
+    f.record("b", None, vec![Evidence::new("on_uat", DONE)]).unwrap();
+    assert_eq!(is(&f, "b"), here("uat", State::Finished));
+    f.record("b", None, vec![Evidence::new("landed", DONE)]).unwrap();
+    assert_eq!(is(&f, "b"), here("uat", State::Finished));
 }
 
 #[test]
 fn journey_7_the_step_is_worked_out_from_the_evidence() {
     let mut f = start(7);
-    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
-    let (key, run) = claim(&mut f, "loop", "mechanic");
-    assert_eq!((key.as_str(), step(&f, "a").as_str()), ("a", "cut"));
-    say(&mut f, "a", &run, "cut", DONE);
-    assert_eq!(step(&f, "a"), "measure");
+    work(&mut f, "loop", &[("product_manager", 1)], &mut Outside);
+    let (key, run) = claim(&mut f, "loop", "coder");
+    assert_eq!((key.as_str(), step(&f, "a").as_str()), ("a", "code"));
+    say(&mut f, "a", &run, "code", DONE);
+    assert_eq!(step(&f, "a"), "test");
 
-    // A failed measure sends the work back; the old measure no longer counts.
-    say(&mut f, "a", &run, "measure", "failed");
-    assert_eq!(step(&f, "a"), "cut");
-    say(&mut f, "a", &run, "cut", DONE);
-    assert_eq!(step(&f, "a"), "measure");
-    f.record("a", Some(&run), vec![Evidence::new("measurements", DONE), Evidence::new("measure", DONE)]).unwrap();
-    assert_eq!(step(&f, "a"), "inspect");
+    // A failed test sends the work back; the old test result no longer counts.
+    say(&mut f, "a", &run, "test", "failed");
+    assert_eq!(step(&f, "a"), "code");
+    say(&mut f, "a", &run, "code", DONE);
+    assert_eq!(step(&f, "a"), "test");
+    f.record("a", Some(&run), vec![Evidence::new("sarif", DONE), Evidence::new("test", DONE)]).unwrap();
+    assert_eq!(step(&f, "a"), "review");
 
     // Nothing but the evidence is kept: a new run takes up where the lost one was.
     f.release("a", &run).unwrap();
-    let (key, run) = claim(&mut f, "loop", "mechanic");
-    assert_eq!((key.as_str(), step(&f, "a").as_str()), ("a", "inspect"));
-    say(&mut f, "a", &run, "inspect", DONE);
-    assert_eq!(is(&f, "a"), here("bench", State::Finished));
+    let (key, run) = claim(&mut f, "loop", "coder");
+    assert_eq!((key.as_str(), step(&f, "a").as_str()), ("a", "review"));
+    say(&mut f, "a", &run, "review", DONE);
+    assert_eq!(is(&f, "a"), here("build", State::Finished));
 
     // Every step done, but what the operation produces was never left.
-    let (key, run) = claim(&mut f, "loop", "mechanic");
+    let (key, run) = claim(&mut f, "loop", "coder");
     assert_eq!(key, "b");
-    for name in ["cut", "measure", "inspect"] {
+    for name in ["code", "test", "review"] {
         say(&mut f, "b", &run, name, DONE);
     }
     assert_eq!(is(&f, "b"), here(HOLD, State::Waiting));
     let arrived = f.get("b").unwrap().evidence.last().unwrap();
-    assert_eq!((arrived.verdict.as_str(), arrived.note.as_str()), (INSUFFICIENT, "missing evidence: measurements"));
+    assert_eq!((arrived.verdict.as_str(), arrived.note.as_str()), (INSUFFICIENT, "missing evidence: sarif"));
 }
 
-/// The outside world, with the bike rewritten to list only these wheels.
+/// The outside world, with the journey rewritten to list only these stories.
 struct Rewritten(&'static [&'static str]);
 
 impl Hooks for Rewritten {
@@ -234,29 +234,29 @@ impl Hooks for Rewritten {
     }
 
     fn parts(&self, traveler: &Traveler) -> Vec<(String, String)> {
-        let wheels = self.0.iter().map(|key| ("wheel".to_string(), key.to_string()));
-        if traveler.key == "j" { wheels.collect() } else { vec![] }
+        let stories = self.0.iter().map(|key| ("story".to_string(), key.to_string()));
+        if traveler.key == "j" { stories.collect() } else { vec![] }
     }
 }
 
 #[test]
-fn journey_8_a_bike_waits_for_its_wheels() {
+fn journey_8_a_journey_waits_for_its_stories() {
     let mut f = start(8);
-    let all: &[(&str, usize)] = &[("planner", 1), ("mechanic", 1)];
-    // Its parts are issued travelers the first time anyone pulls. Wheel, wheel, then bike.
+    let all: &[(&str, usize)] = &[("product_manager", 1), ("coder", 1)];
+    // Its parts are issued travelers the first time anyone pulls. Story, story, then journey.
     assert_eq!(work(&mut f, "loop", all, &mut Outside), ["s1"]);
-    assert_eq!(f.get("s2").map(|t| (t.kind.as_str(), t.part_of.as_deref())), Some(("wheel", Some("j"))));
+    assert_eq!(f.get("s2").map(|t| (t.kind.as_str(), t.part_of.as_deref())), Some(("story", Some("j"))));
     while !work(&mut f, "loop", all, &mut Outside).is_empty() {}
     f.pull("loop", &[], &Outside);
-    assert_eq!((at(&f, "packed"), is(&f, "j")), (vec!["s1".to_string(), "s2".into()], here("orders", State::Finished)));
+    assert_eq!((at(&f, "dev"), is(&f, "j")), (vec!["s1".to_string(), "s2".into()], here("backlog", State::Finished)));
 
-    // Made is not enough: the bike waits until every wheel is boxed.
-    f.record("s1", None, vec![Evidence::new("boxed", DONE)]).unwrap();
+    // Built is not enough: the journey waits until every story has landed.
+    f.record("s1", None, vec![Evidence::new("landed", DONE)]).unwrap();
     assert!(work(&mut f, "loop", all, &mut Outside).is_empty());
-    f.record("s2", None, vec![Evidence::new("boxed", DONE)]).unwrap();
+    f.record("s2", None, vec![Evidence::new("landed", DONE)]).unwrap();
     assert_eq!(work(&mut f, "loop", all, &mut Outside), ["j"]);
 
-    // The bike is rewritten without s2: s2 is an exception, once, and a new wheel is issued.
+    // The journey is rewritten without s2: s2 is an exception, once, and a new story is issued.
     f.pull("loop", &[], &Rewritten(&["s1", "s3"]));
     assert_eq!(is(&f, "s2"), here(HOLD, State::Waiting));
     assert_eq!(f.get("s2").unwrap().evidence.last().unwrap().note, "no longer a part of j");
@@ -266,7 +266,7 @@ fn journey_8_a_bike_waits_for_its_wheels() {
     assert_eq!(f.get("s2").unwrap().evidence.len(), records);
 }
 
-/// An engineer's own world: its measures fail the first time, and its sorter is out.
+/// An engineer's own world: its tests fail the first time, and its sorter is out.
 struct Mine {
     checked: usize,
 }
@@ -281,8 +281,8 @@ impl Hooks for Mine {
 
     fn check(&mut self, step: &Step, _: &Traveler, left: &[Evidence]) -> Option<Evidence> {
         self.checked += 1;
-        let first_measure = step.name == "measure" && left.iter().any(|e| e.name == "measurements") && self.checked <= 2;
-        first_measure.then(|| Evidence::new("measure", "failed").note("the wheel is out of true"))
+        let first_sarif = step.name == "test" && left.iter().any(|e| e.name == "sarif") && self.checked <= 2;
+        first_sarif.then(|| Evidence::new("test", "failed").note("the sarif has errors"))
     }
 }
 
@@ -292,36 +292,36 @@ fn journey_9_an_engineer_plugs_in_their_own_world() {
     let mut mine = Mine { checked: 0 };
     // A step that is not yet done gives the traveler back, parked: no worker is spent asking again
     // until someone outside has said something about it.
-    assert_eq!(work(&mut f, "loop", &[("planner", 1)], &mut mine), ["a"]);
-    assert_eq!(is(&f, "a"), here("sorting", State::Waiting));
-    assert!(work(&mut f, "loop", &[("planner", 1)], &mut mine).is_empty());
+    assert_eq!(work(&mut f, "loop", &[("product_manager", 1)], &mut mine), ["a"]);
+    assert_eq!(is(&f, "a"), here("triage", State::Waiting));
+    assert!(work(&mut f, "loop", &[("product_manager", 1)], &mut mine).is_empty());
 
     // The routing changes. The traveler on the line keeps the version it was issued from.
     let mut f = Factory::load(shop_v2(), f.travelers).unwrap();
-    f.place("repair", "b", "orders").unwrap();
+    f.place("issue", "b", "backlog").unwrap();
     assert_eq!((f.get("a").unwrap().version, f.get("b").unwrap().version), (1, 2));
 
-    // The check overrules the step: cut and measure run twice for b.
-    assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut mine), ["b"]);
-    assert_eq!(is(&f, "b"), here("bench", State::Finished));
+    // The check overrules the step: code and test run twice for b.
+    assert_eq!(work(&mut f, "loop", &[("coder", 1)], &mut mine), ["b"]);
+    assert_eq!(is(&f, "b"), here("build", State::Finished));
     let b = f.get("b").unwrap();
-    assert_eq!(b.evidence.iter().filter(|e| e.name == "cut").count(), 2);
-    assert!(!b.evidence.iter().any(|e| e.station == "sorting"));
-    assert_eq!(is(&f, "a"), here("sorting", State::Waiting));
+    assert_eq!(b.evidence.iter().filter(|e| e.name == "code").count(), 2);
+    assert!(!b.evidence.iter().any(|e| e.station == "triage"));
+    assert_eq!(is(&f, "a"), here("triage", State::Waiting));
 
     // Word from outside puts it back in front of its worker. A run is never named twice, even by a factory loaded again.
     f.record("a", None, vec![Evidence::new("sorter", "back")]).unwrap();
-    let (_, run) = claim(&mut f, "loop", "planner");
+    let (_, run) = claim(&mut f, "loop", "product_manager");
     assert!(!f.travelers.iter().flat_map(|t| &t.evidence).any(|e| e.run.as_deref() == Some(run.as_str())));
 }
 
-/// An inspector who is a person: their verdict comes from outside.
-struct Inspected;
+/// A reviewer who is a person: their verdict comes from outside.
+struct Reviewed;
 
-impl Hooks for Inspected {
+impl Hooks for Reviewed {
     fn perform(&mut self, step: &Step, traveler: &Traveler) -> Vec<Evidence> {
         match step.name.as_str() {
-            "inspect" => vec![],
+            "review" => vec![],
             _ => Outside.perform(step, traveler),
         }
     }
@@ -330,18 +330,18 @@ impl Hooks for Inspected {
 #[test]
 fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     let mut f = Factory::new(shop()).unwrap();
-    f.place("repair", "a", "bench").unwrap();
-    // The inspection waits on someone outside: the repair is parked at the bench, and no mechanic is given it.
-    assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected), ["a"]);
-    assert_eq!(is(&f, "a"), here("bench", State::Waiting));
-    assert!(f.pull("loop", &[("mechanic", 1)], &Inspected).is_empty());
+    f.place("issue", "a", "build").unwrap();
+    // The review waits on someone outside: the issue is parked at build, and no coder is given it.
+    assert_eq!(work(&mut f, "loop", &[("coder", 1)], &mut Reviewed), ["a"]);
+    assert_eq!(is(&f, "a"), here("build", State::Waiting));
+    assert!(f.pull("loop", &[("coder", 1)], &Reviewed).is_empty());
 
-    // Rejected: back to the mechanic's step, so a mechanic is given it again, and it comes to inspection again.
-    f.record("a", None, vec![Evidence::new("inspect", "rejected")]).unwrap();
-    assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected), ["a"]);
-    assert_eq!(is(&f, "a"), here("bench", State::Waiting));
+    // Rejected: back to the coder's step, so a coder is given it again, and it comes to review again.
+    f.record("a", None, vec![Evidence::new("review", "rejected")]).unwrap();
+    assert_eq!(work(&mut f, "loop", &[("coder", 1)], &mut Reviewed), ["a"]);
+    assert_eq!(is(&f, "a"), here("build", State::Waiting));
 
-    // Approved: the workflow is over with no worker in it, and the repair is finished where it is.
-    f.record("a", None, vec![Evidence::new("inspect", DONE)]).unwrap();
-    assert_eq!(is(&f, "a"), here("bench", State::Finished));
+    // Approved: the workflow is over with no worker in it, and the issue is finished where it is.
+    f.record("a", None, vec![Evidence::new("review", DONE)]).unwrap();
+    assert_eq!(is(&f, "a"), here("build", State::Finished));
 }

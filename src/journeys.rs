@@ -11,12 +11,12 @@ pub struct Journey {
 }
 
 const JIRA: &str = "A ticket board: backlog, todo (2), doing, review (1), done. Hold is worked by the lead.";
-const SHOP: &str = "A bicycle workshop, three lines. Office: orders, sorting, drawing. Workshop: bench (cut, measure, inspect; leaves measurements). Dispatch: packed, shipped. Wheels, repairs and bikes each have a routing.";
+const SHOP: &str = "Three lines. Design: backlog, triage, interview. Build: build (code, test, review; leaves sarif). Release: dev, uat. Stories, issues and journeys each have a routing.";
 
 pub fn journeys() -> Vec<Journey> {
     vec![
         Journey {
-            title: "Backlog to done",
+            title: "Backlog to landed",
             on: JIRA,
             steps: &[
                 "Pull with dev free 1. The whole line settles: todo fills to 2, a is claimed at doing.",
@@ -51,13 +51,13 @@ pub fn journeys() -> Vec<Journey> {
             title: "Two kinds take different routings",
             on: SHOP,
             steps: &[
-                "Pull with planner free 2. Both repairs are at sorting under one run; the wheel is at drawing.",
-                "Finish them. Pull with mechanic free 1: the bench takes the lowest position, whatever its kind.",
-                "The wheel never visits sorting, and the repairs never visit drawing.",
+                "Pull with product_manager free 2. Both issues are at triage under one run; the story is at interview.",
+                "Finish them. Pull with coder free 1: build takes the lowest position, whatever its kind.",
+                "The story never visits triage, and the issues never visit interview.",
             ],
             start: || {
-                let mut f = with(shop(), "repair", &["i1", "i2"]);
-                f.place("wheel", "s1", "orders").unwrap();
+                let mut f = with(shop(), "issue", &["i1", "i2"]);
+                f.place("story", "s1", "backlog").unwrap();
                 f
             },
         },
@@ -75,14 +75,14 @@ pub fn journeys() -> Vec<Journey> {
             title: "Work waits on the outside world, and on another traveler",
             on: SHOP,
             steps: &[
-                "b is after a's boxed. Work a through the bench; b stays at orders however much room there is.",
-                "Pull: a is at packed, waiting. Nothing works packed: its operation waits for evidence.",
-                "Record boxed on a with no run. It is finished at packed, and b may move.",
-                "Record delivered on a traveler waiting at packed. It is already further on, so it moves to shipped.",
+                "b is after a's landed. Work a through build; b stays at backlog however much room there is.",
+                "Pull: a is at dev, waiting. Nothing works dev: its operation waits for evidence.",
+                "Record landed on a with no run. It is finished at dev, and b may move.",
+                "Record on_uat on a traveler waiting at dev. It is already further on, so it moves to uat.",
             ],
             start: || {
-                let mut f = with(shop(), "repair", &["a", "b"]);
-                f.get_mut("b").unwrap().after = vec![("a".into(), "boxed".into())];
+                let mut f = with(shop(), "issue", &["a", "b"]);
+                f.get_mut("b").unwrap().after = vec![("a".into(), "landed".into())];
                 f
             },
         },
@@ -90,24 +90,24 @@ pub fn journeys() -> Vec<Journey> {
             title: "The step is worked out from the evidence",
             on: SHOP,
             steps: &[
-                "Claim a at the bench. Its step is cut. Record cut: done. Its step is measure.",
-                "Record measure: failed. Its step is cut again; record cut: done and it is measure again.",
-                "Record measure: done and measurements, then release the run. The next run starts at inspect.",
-                "Record inspect: done. The operation is done because measurements were left this visit.",
-                "Do the same for b without measurements. It goes to hold: missing evidence.",
+                "Claim a at build. Its step is code. Record code: done. Its step is test.",
+                "Record test: failed. Its step is code again; record code: done and it is test again.",
+                "Record test: done and sarif, then release the run. The next run starts at review.",
+                "Record review: done. The operation is done because sarif was left this visit.",
+                "Do the same for b without sarif. It goes to hold: missing evidence.",
             ],
-            start: || with(shop(), "repair", &["a", "b"]),
+            start: || with(shop(), "issue", &["a", "b"]),
         },
         Journey {
-            title: "A bike waits for its wheels",
+            title: "A journey waits for its stories",
             on: SHOP,
             steps: &[
-                "Only the bike j is placed. Pull: its parts s1 and s2 are issued travelers, from outside's answer.",
-                "j stays at orders while either wheel has yet to be boxed.",
-                "Draw, make and box both wheels. Now the bench takes j.",
-                "A wheel the bike no longer lists goes to hold (the tests do this; here j's parts are fixed).",
+                "Only the journey j is placed. Pull: its parts s1 and s2 are issued travelers, from outside's answer.",
+                "j stays at backlog while either story has yet to land.",
+                "Interview, build and land both stories. Now build takes j.",
+                "A story the journey no longer lists goes to hold (the tests do this; here j's parts are fixed).",
             ],
-            start: || with(shop(), "bike", &["j"]),
+            start: || with(shop(), "journey", &["j"]),
         },
         Journey {
             title: "An engineer plugs in their own world",
@@ -118,20 +118,20 @@ pub fn journeys() -> Vec<Journey> {
                 "A step that is not yet done gives the traveler back, parked until word comes from outside.",
                 "A routing changed to a new version leaves a traveler on the line on its old one.",
             ],
-            start: || with(shop(), "repair", &["a"]),
+            start: || with(shop(), "issue", &["a"]),
         },
     ]
 }
 
 /// The outside world of the fixtures: says done to every step, leaves what the
-/// make and draw workflows produce, and knows what `j` is made of.
+/// build and interview workflows produce, and knows what `j` is made of.
 pub struct Outside;
 
 impl Hooks for Outside {
     fn perform(&mut self, step: &Step, _: &Traveler) -> Vec<Evidence> {
         let made = match step.name.as_str() {
-            "measure" => Some(Evidence::new("measurements", DONE).pointer("reports/measurements.json")),
-            "sketch" => Some(Evidence::new("sketch_ok", DONE)),
+            "test" => Some(Evidence::new("sarif", DONE).pointer("s3://evidence/sarif.json")),
+            "ask" => Some(Evidence::new("criteria", DONE)),
             _ => None,
         };
         made.into_iter().chain([Evidence::new(&step.name, DONE)]).collect()
@@ -139,18 +139,16 @@ impl Hooks for Outside {
 
     fn parts(&self, traveler: &Traveler) -> Vec<(String, String)> {
         match traveler.key.as_str() {
-            "j" => vec![("wheel".into(), "s1".into()), ("wheel".into(), "s2".into())],
+            "j" => vec![("story".into(), "s1".into()), ("story".into(), "s2".into())],
             _ => vec![],
         }
     }
 }
 
-/// A factory with `keys` placed at the first station of its first line.
 fn with(config: Config, kind: &str, keys: &[&str]) -> Factory {
-    let first = config.lines[0].stations[0].name.clone();
     let mut f = Factory::new(config).unwrap();
     for key in keys {
-        f.place(kind, key, &first).unwrap();
+        f.place(kind, key, "backlog").unwrap();
     }
     f
 }
@@ -196,71 +194,71 @@ pub fn broken() -> Config {
 }
 
 pub fn shop() -> Config {
-    let bench = || Operation { produces: vec!["measurements".into()], ..op("bench", Some("make")) };
-    let packed = || Operation { produces: vec!["boxed".into()], ..op("packed", None) };
-    let shipped = || Operation { produces: vec!["delivered".into()], ..op("shipped", None) };
+    let build = || Operation { produces: vec!["sarif".into()], ..op("build", Some("build")) };
+    let dev = || Operation { produces: vec!["landed".into()], ..op("dev", None) };
+    let uat = || Operation { produces: vec!["on_uat".into()], ..op("uat", None) };
     Config {
         lines: vec![
             line(
-                "office",
+                "design",
                 vec![
-                    station("orders", None, Buffer::None),
-                    station("sorting", Some("planner"), Buffer::All),
-                    station("drawing", Some("planner"), Buffer::None),
+                    station("backlog", None, Buffer::None),
+                    station("triage", Some("product_manager"), Buffer::All),
+                    station("interview", Some("product_manager"), Buffer::None),
                 ],
             ),
-            line("workshop", vec![station("bench", Some("mechanic"), Buffer::None)]),
-            line("dispatch", vec![station("packed", None, Buffer::None), station("shipped", None, Buffer::None)]),
+            line("build", vec![station("build", Some("coder"), Buffer::None)]),
+            line("release", vec![station("dev", None, Buffer::None), station("uat", None, Buffer::None)]),
         ],
-        workers: vec![worker("planner", false), worker("mechanic", false), worker("foreman", false)],
+        workers: vec![worker("product_manager", false), worker("coder", false), worker("project_manager", false)],
         workflows: vec![
-            workflow("sort", vec![step("sort", "planner", &[])]),
-            workflow("draw", vec![step("sketch", "planner", &[])]),
+            workflow("triage", vec![step("sort", "product_manager", &[])]),
+            workflow("interview", vec![step("ask", "product_manager", &[])]),
             workflow(
-                "make",
+                "build",
                 vec![
-                    step("cut", "mechanic", &[]),
-                    step("measure", "gauge", &[("failed", "cut")]),
-                    step("inspect", "inspector", &[("rejected", "cut")]),
+                    step("code", "coder", &[]),
+                    step("test", "recipe", &[("failed", "code")]),
+                    step("review", "reviewer", &[("rejected", "code")]),
                 ],
             ),
-            workflow("resolve", vec![step("fix", "foreman", &[])]),
+            workflow("resolve", vec![step("fix", "project_manager", &[])]),
         ],
         routings: vec![
             routing(
-                "wheel",
+                "story",
                 1,
                 vec![
-                    op("orders", None),
-                    Operation { produces: vec!["sketch_ok".into()], ..op("drawing", Some("draw")) },
-                    bench(),
-                    packed(),
-                    shipped(),
+                    op("backlog", None),
+                    Operation { produces: vec!["criteria".into()], ..op("interview", Some("interview")) },
+                    build(),
+                    dev(),
+                    uat(),
                 ],
             ),
-            routing("repair", 1, vec![op("orders", None), op("sorting", Some("sort")), bench(), packed(), shipped()]),
+            routing("issue", 1, vec![op("backlog", None), op("triage", Some("triage")), build(), dev(), uat()]),
             routing(
-                "bike",
+                "journey",
                 1,
                 vec![
-                    op("orders", None),
-                    Operation { demands: vec![Demand::Parts("boxed".into())], ..bench() },
-                    packed(),
-                    shipped(),
+                    op("backlog", None),
+                    Operation { demands: vec![Demand::Parts("landed".into())], ..build() },
+                    dev(),
+                    uat(),
                 ],
             ),
         ],
-        hold: Hold { worker: Some("foreman".into()), run: Some("resolve".into()) },
+        hold: Hold { worker: Some("project_manager".into()), run: Some("resolve".into()) },
     }
 }
 
-/// The shop after its repair routing is changed: repairs skip sorting.
+/// The shop after its issue routing is changed: issues skip triage.
 pub fn shop_v2() -> Config {
     let mut config = shop();
-    let mut repair = config.routings[1].clone();
-    repair.version = 2;
-    repair.operations.remove(1);
-    config.routings.push(repair);
+    let mut issue = config.routings[1].clone();
+    issue.version = 2;
+    issue.operations.remove(1);
+    config.routings.push(issue);
     config
 }
 
