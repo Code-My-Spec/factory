@@ -734,6 +734,14 @@ impl Factory {
             }
             return;
         }
+        // Waiting on someone outside at a step of a workflow, and they have said: the workflow may be over
+        // (a check went green, an owner approved), with no worker there to end it.
+        if t.state == State::Waiting && self.steps(t).is_some() {
+            if let At::Ended(outcome) = self.at(t) {
+                self.end(i, &outcome);
+            }
+            return;
+        }
         // Nothing is worked here: evidence from outside may finish it, or show
         // it is already further on. It is never moved back.
         let ops = self.operations(t);

@@ -314,3 +314,34 @@ fn journey_9_an_engineer_plugs_in_their_own_world() {
     let (_, run) = claim(&mut f, "loop", "product_manager");
     assert!(!f.travelers.iter().flat_map(|t| &t.evidence).any(|e| e.run.as_deref() == Some(run.as_str())));
 }
+
+/// A reviewer who is a person: their verdict comes from outside.
+struct Reviewed;
+
+impl Hooks for Reviewed {
+    fn perform(&mut self, step: &Step, traveler: &Traveler) -> Vec<Evidence> {
+        match step.name.as_str() {
+            "review" => vec![],
+            _ => Outside.perform(step, traveler),
+        }
+    }
+}
+
+#[test]
+fn word_from_outside_ends_a_workflow_no_worker_is_in() {
+    let mut f = Factory::new(shop()).unwrap();
+    f.place("issue", "a", "build").unwrap();
+    // The review waits on someone outside: the issue is parked at build, and no coder is given it.
+    assert_eq!(work(&mut f, "loop", &[("coder", 1)], &mut Reviewed), ["a"]);
+    assert_eq!(is(&f, "a"), here("build", State::Waiting));
+    assert!(f.pull("loop", &[("coder", 1)], &Reviewed).is_empty());
+
+    // Rejected: back to the coder's step, so a coder is given it again, and it comes to review again.
+    f.record("a", None, vec![Evidence::new("review", "rejected")]).unwrap();
+    assert_eq!(work(&mut f, "loop", &[("coder", 1)], &mut Reviewed), ["a"]);
+    assert_eq!(is(&f, "a"), here("build", State::Waiting));
+
+    // Approved: the workflow is over with no worker in it, and the issue is finished where it is.
+    f.record("a", None, vec![Evidence::new("review", DONE)]).unwrap();
+    assert_eq!(is(&f, "a"), here("build", State::Finished));
+}
