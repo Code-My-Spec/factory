@@ -1,7 +1,7 @@
 //! A software factory, modelled on a shop floor: a workpiece follows a routing
 //! through lines and stations and carries a traveler.
 //!
-//! The workpiece itself (the ticket, the story, the post) lives outside. The
+//! The workpiece itself (the ticket, the wheel, the post) lives outside. The
 //! traveler is the one thing kept: where the workpiece is, which run holds it,
 //! and the evidence of everything that happened to it. Everything else is
 //! configuration. The engine is pure: no storage, no files, no clock. Whoever
@@ -271,7 +271,7 @@ pub enum State {
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Evidence {
-    /// The step that ended, or what was produced (`sarif`, `criteria`, `plan`).
+    /// The step that ended, or what was produced (`measurements`, `sketch_ok`, `plan`).
     pub name: String,
     pub verdict: String,
     /// What the next worker needs to know.
