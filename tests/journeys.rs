@@ -290,9 +290,11 @@ impl Hooks for Mine {
 fn journey_9_an_engineer_plugs_in_their_own_world() {
     let mut f = start(9);
     let mut mine = Mine { checked: 0 };
-    // A step that is not yet done gives the traveler back.
+    // A step that is not yet done gives the traveler back, parked: no worker is spent asking again
+    // until someone outside has said something about it.
     assert_eq!(work(&mut f, "loop", &[("product_manager", 1)], &mut mine), ["a"]);
     assert_eq!(is(&f, "a"), here("triage", State::Waiting));
+    assert!(work(&mut f, "loop", &[("product_manager", 1)], &mut mine).is_empty());
 
     // The routing changes. The traveler on the line keeps the version it was issued from.
     let mut f = Factory::load(shop_v2(), f.travelers).unwrap();
@@ -307,7 +309,8 @@ fn journey_9_an_engineer_plugs_in_their_own_world() {
     assert!(!b.evidence.iter().any(|e| e.station == "triage"));
     assert_eq!(is(&f, "a"), here("triage", State::Waiting));
 
-    // A run is never named twice, even by a factory loaded again.
+    // Word from outside puts it back in front of its worker. A run is never named twice, even by a factory loaded again.
+    f.record("a", None, vec![Evidence::new("sorter", "back")]).unwrap();
     let (_, run) = claim(&mut f, "loop", "product_manager");
     assert!(!f.travelers.iter().flat_map(|t| &t.evidence).any(|e| e.run.as_deref() == Some(run.as_str())));
 }

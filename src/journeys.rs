@@ -115,7 +115,7 @@ pub fn journeys() -> Vec<Journey> {
             steps: &[
                 "A worker is one loop: pull, ask the step, perform, check, record. (The tests run it; here you are the hooks.)",
                 "A check that fails a step overrules the step's own verdict.",
-                "A step that is not yet done releases the traveler.",
+                "A step that is not yet done gives the traveler back, parked until word comes from outside.",
                 "A routing changed to a new version leaves a traveler on the line on its old one.",
             ],
             start: || with(shop(), "issue", &["a"]),

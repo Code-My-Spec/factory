@@ -393,7 +393,11 @@ impl App {
                 self.view(self.factory.get(key).ok_or("it is gone")?)
             }
             ("POST", ["travelers", key, "release"]) => {
-                self.factory.release(key, field(body, "run")?)?;
+                // Parked: its step waits on someone outside, and it is not handed out again until they have said.
+                match body["park"] == true {
+                    true => self.factory.park(key, field(body, "run")?)?,
+                    false => self.factory.release(key, field(body, "run")?)?,
+                }
                 json!(self.factory.get(key))
             }
             ("POST", ["travelers", key, "pull_in"]) => {
@@ -566,7 +570,7 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
         let mut evidence = said["evidence"].as_array().cloned().unwrap_or_default();
         if said["verdict"].is_null() {
             let _ = post(&format!("{at}/evidence"), json!({ "run": run, "evidence": evidence }));
-            let _ = post(&format!("{at}/release"), json!({ "run": run }));
+            let _ = post(&format!("{at}/release"), json!({ "run": run, "park": true }));
             return;
         }
         evidence.push(json!({ "name": name, "verdict": said["verdict"], "note": said["note"].as_str().unwrap_or_default() }));

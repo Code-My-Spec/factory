@@ -315,6 +315,9 @@ pub struct Traveler {
     pub run: Option<String>,
     pub held_from: Option<String>,
     pub pulled_in: bool,
+    /// Its step waits on someone outside: no worker claims it until evidence is recorded on it.
+    #[cfg_attr(feature = "json", serde(default))]
+    pub parked: bool,
     /// The assembly whose parts last listed it.
     #[cfg_attr(feature = "json", serde(default))]
     pub part_of: Option<String>,
@@ -418,6 +421,7 @@ impl Factory {
                     held_from: None,
                     pulled_in: false,
                     part_of: None,
+                    parked: false,
                     after: vec![],
                     evidence: vec![],
                 });
@@ -493,6 +497,8 @@ impl Factory {
             return Err(format!("evidence may not be named {ARRIVED}"));
         }
         let t = &mut self.travelers[i];
+        // News for a traveler that waited on some: its step is asked again.
+        t.parked = false;
         for mut e in evidence {
             e.station = t.station.clone();
             e.run = run.map(str::to_string);
@@ -509,6 +515,17 @@ impl Factory {
         let t = &mut self.travelers[i];
         t.state = State::Waiting;
         t.run = None;
+        Ok(())
+    }
+
+    /// The run `run` found `key`'s step waiting on someone outside (a person's
+    /// decision, a check that has not reported): it waits at its station, and
+    /// no worker is given it again until evidence is recorded on it.
+    pub fn park(&mut self, key: &str, run: &str) -> Result<(), String> {
+        self.release(key, run)?;
+        if let Some(t) = self.get_mut(key) {
+            t.parked = true;
+        }
         Ok(())
     }
 
@@ -661,7 +678,7 @@ impl Factory {
 
     fn claimable(&self, i: usize, worker: &str, parts: &BTreeMap<String, Vec<String>>) -> bool {
         let t = &self.travelers[i];
-        if t.state != State::Waiting || self.steps(t).is_none() {
+        if t.state != State::Waiting || t.parked || self.steps(t).is_none() {
             return false;
         }
         match self.operation(t) {
@@ -760,8 +777,8 @@ impl Factory {
 }
 
 /// One turn of a worker: pull, then work each traveler handed back, step by
-/// step, until its run ends or a step is not yet done. Gives the keys worked.
-// shortcut: a step that is not yet done (a person's decision) releases the traveler, so the next turn asks again; give it a way to stay claimed if asking every turn costs too much.
+/// step, until its run ends or a step is not yet done, which parks it until
+/// evidence comes from outside. Gives the keys worked.
 pub fn work(factory: &mut Factory, by: &str, free: &[(&str, usize)], hooks: &mut dyn Hooks) -> Vec<String> {
     let claimed = factory.pull(by, free, &*hooks);
     for (key, run) in &claimed {
@@ -770,7 +787,7 @@ pub fn work(factory: &mut Factory, by: &str, free: &[(&str, usize)], hooks: &mut
             let mut left = hooks.perform(&step, &traveler);
             if !left.iter().any(|e| e.name == step.name) {
                 let _ = factory.record(key, Some(run), left);
-                let _ = factory.release(key, run);
+                let _ = factory.park(key, run);
                 break;
             }
             left.extend(hooks.check(&step, &traveler, &left));
