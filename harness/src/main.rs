@@ -20,7 +20,7 @@
 //! finished and whether it wants another order, each time any of those change;
 //! the reply is `{order, cancelled}`. It pushes `event` for every change to a
 //! traveler. The server pushes `order` when there is something to take and
-//! `cancelled` with `keys`. A plant whose channel is down is a plant the server
+//! `cancelled` with `keys`, and `evidence` with a `key` and what someone outside said of that traveler. A plant whose channel is down is a plant the server
 //! may give up on: it finds out what is no longer its own when it joins again.
 //!
 //! `sign-in` signs this machine in to that server by the OAuth device grant.
@@ -283,6 +283,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                     }
                     "order" => (asked, ask) = (None, true),
                     "cancelled" => lock().told(&json!({}), &json!({ "cancelled": payload["keys"] }))?,
+                    "evidence" => lock().heard(payload)?,
                     "phx_error" | "phx_close" => return Err(format!("the server closed {topic}")),
                     _ => {}
                 }
@@ -459,6 +460,22 @@ impl App {
             self.factory.place(kind, key, &first.ok_or(format!("the order {key} is a {kind}, which this plant has no routing for"))?)?;
             self.db.execute("INSERT OR IGNORE INTO orders (key) VALUES (?1)", [key]).map_err(|e| e.to_string())?;
         }
+        self.keep(before)
+    }
+
+    /// Word from the book about a traveler: `{"key", "evidence": [...]}`, recorded as from outside. The book may
+    /// say it again (it cannot know what was heard before a channel dropped), so what is already there is left out.
+    fn heard(&mut self, said: &Value) -> Result<(), String> {
+        let Some(traveler) = said["key"].as_str().and_then(|key| self.factory.get(key)) else { return Ok(()) };
+        let key = traveler.key.clone();
+        let evidence: Vec<Evidence> = serde_json::from_value(said["evidence"].clone()).map_err(|e| format!("evidence: {e}"))?;
+        let same = |a: &Evidence, b: &Evidence| (&a.name, &a.verdict, &a.note, &a.pointer) == (&b.name, &b.verdict, &b.note, &b.pointer);
+        let new: Vec<Evidence> = evidence.into_iter().filter(|e| !traveler.evidence.iter().any(|had| same(had, e))).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let before = self.bodies();
+        self.factory.record(&key, None, new)?;
         self.keep(before)
     }
 

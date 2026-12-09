@@ -88,6 +88,11 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
             if *cancel.lock().unwrap() && !pushed {
                 pushed = true;
                 socket.send(Message::text(json!([null, null, "plant:demo", "cancelled", {"keys": ["j"]}]).to_string())).unwrap();
+                // Word about a traveler, said twice, as a book that cannot know what was heard would.
+                for _ in 0..2 {
+                    let word = json!({"key": "lone", "evidence": [{"name": "signed_for", "verdict": "done", "note": "by the customer"}]});
+                    socket.send(Message::text(json!([null, null, "plant:demo", "evidence", word]).to_string())).unwrap();
+                }
             }
             let Ok(Message::Text(text)) = socket.read() else { continue };
             let frame: Value = serde_json::from_str(&text).unwrap();
@@ -188,7 +193,11 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     // The book cancels the bike: the plant drops it and its wheel, and says so.
     *cancel.lock().unwrap() = true;
     wait("j and s1 dropped", || get(&format!("{url}/travelers")).is_some_and(|all| all.as_array().unwrap().iter().all(|t| t["key"] == "lone")));
+    // What the book says about a traveler is recorded on it, once.
+    wait("lone signed for", || get(&format!("{url}/travelers/lone")).is_some_and(|t| t["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "signed_for").count() == 1));
     wait("the drop was posted", || heard.lock().unwrap().iter().any(|e| e["event"] == "dropped" && e["key"] == "s1" && e["plant"] == "laptop"));
+    let signed = get(&format!("{url}/travelers/lone")).unwrap();
+    assert_eq!(signed["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "signed_for").count(), 1, "said twice, recorded twice");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
