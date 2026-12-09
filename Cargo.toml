@@ -1,0 +1,14 @@
+[package]
+name = "factory"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# A JSON form for the config and the travelers, for whoever stores or sends them.
+json = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[workspace]
+members = [".", "harness"]

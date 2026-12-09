@@ -1,0 +1,113 @@
+{
+  "lines": [
+    {
+      "name": "build",
+      "stations": [
+        {
+          "name": "build",
+          "worker": "coder"
+        }
+      ]
+    },
+    {
+      "name": "release",
+      "stations": [
+        {
+          "name": "landed"
+        }
+      ]
+    }
+  ],
+  "workers": [
+    {
+      "name": "coder"
+    },
+    {
+      "name": "project_manager"
+    }
+  ],
+  "workflows": [
+    {
+      "name": "build",
+      "steps": [
+        {
+          "name": "work",
+          "actor": "coder"
+        },
+        {
+          "name": "walk",
+          "actor": "recipe",
+          "on": {
+            "failed": "work"
+          }
+        }
+      ]
+    },
+    {
+      "name": "fix",
+      "steps": [
+        {
+          "name": "fix",
+          "actor": "coder"
+        },
+        {
+          "name": "walk",
+          "actor": "recipe",
+          "on": {
+            "failed": "fix"
+          }
+        }
+      ]
+    },
+    {
+      "name": "resolve",
+      "steps": [
+        {
+          "name": "fix",
+          "actor": "project_manager"
+        }
+      ]
+    }
+  ],
+  "routings": [
+    {
+      "kind": "journey",
+      "version": 1,
+      "operations": [
+        {
+          "at": "build",
+          "run": "build"
+        },
+        {
+          "at": "landed"
+        }
+      ]
+    },
+    {
+      "kind": "issue",
+      "version": 1,
+      "operations": [
+        {
+          "at": "build",
+          "run": "fix"
+        },
+        {
+          "at": "landed"
+        }
+      ]
+    }
+  ],
+  "hold": {
+    "worker": "project_manager",
+    "run": "resolve"
+  },
+  "hooks": {
+    "perform": [
+      "sh",
+      "perform.sh"
+    ],
+    "check": [],
+    "parts": []
+  },
+  "events": []
+}

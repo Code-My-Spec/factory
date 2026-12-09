@@ -1,0 +1,34 @@
+{
+  "lines": [
+    {"name": "design", "stations": [{"name": "backlog"}]},
+    {"name": "build", "stations": [{"name": "build", "worker": "coder"}]},
+    {"name": "release", "stations": [{"name": "dev"}]}
+  ],
+  "workers": [{"name": "coder"}, {"name": "project_manager"}],
+  "workflows": [
+    {"name": "build", "steps": [
+      {"name": "code", "actor": "coder"},
+      {"name": "test", "actor": "recipe", "on": {"failed": "code"}}
+    ]},
+    {"name": "resolve", "steps": [{"name": "fix", "actor": "project_manager"}]}
+  ],
+  "routings": [
+    {"kind": "story", "version": 1, "operations": [
+      {"at": "backlog"},
+      {"at": "build", "run": "build", "produces": ["sarif"]},
+      {"at": "dev", "produces": ["landed"]}
+    ]},
+    {"kind": "journey", "version": 1, "operations": [
+      {"at": "backlog"},
+      {"at": "build", "run": "build", "demands": [{"parts": "landed"}], "produces": ["sarif"]},
+      {"at": "dev", "produces": ["landed"]}
+    ]}
+  ],
+  "hold": {"worker": "project_manager", "run": "resolve"},
+  "hooks": {
+    "perform": ["sh", "example/perform.sh"],
+    "check": ["sh", "example/check.sh"],
+    "parts": ["sh", "example/parts.sh"]
+  },
+  "events": []
+}

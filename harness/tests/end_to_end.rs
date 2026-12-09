@@ -1,0 +1,341 @@
+//! The real binary, both roles, the example config and its shell hooks.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Stop(Child);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn harness(args: &[&str]) -> Stop {
+    Stop(Command::new(env!("CARGO_BIN_EXE_harness")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).spawn().unwrap())
+}
+
+fn get(url: &str) -> Option<Value> {
+    ureq::get(url).call().ok()?.into_json().ok()
+}
+
+/// Asks until `ready` says yes, for at most ten seconds.
+fn until(url: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let started = Instant::now();
+    loop {
+        let seen = get(url);
+        if let Some(value) = seen.as_ref().filter(|v| ready(v)) {
+            return value.clone();
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{url} never got there: {seen:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn at(station: &'static str, state: &'static str) -> impl Fn(&Value) -> bool {
+    move |v| v["traveler"]["station"] == station && v["traveler"]["state"] == state
+}
+
+/// A server on this machine that answers every JSON body posted to it with what `answer` gives.
+fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let out = match reader.read_exact(&mut body).ok().and_then(|_| serde_json::from_slice(&body).ok()) {
+                Some(body) => answer(body).to_string(),
+                None => "{}".into(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    url
+}
+
+/// An order book on a Phoenix channel, for one plant. It gives out a lone story, then a journey,
+/// and pushes `cancelled` for the journey once `cancel` is set.
+fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc<Mutex<bool>>) -> String {
+    use tungstenite::Message;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/socket/websocket?vsn=2.0.0", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let (mut given, mut pushed) = (0, false);
+        loop {
+            if *cancel.lock().unwrap() && !pushed {
+                pushed = true;
+                socket.send(Message::text(json!([null, null, "plant:demo", "cancelled", {"keys": ["j"]}]).to_string())).unwrap();
+            }
+            let Ok(Message::Text(text)) = socket.read() else { continue };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            let response = match frame[3].as_str().unwrap() {
+                "event" => {
+                    told.lock().unwrap().push(frame[4].clone());
+                    continue;
+                }
+                "take" => {
+                    asked.lock().unwrap().push(frame[4].clone());
+                    if given == 0 {
+                        // Nudged while its first take is unanswered: it must wait for the answer, not ask again.
+                        socket.send(Message::text(json!([null, null, "plant:demo", "order", {}]).to_string())).unwrap();
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    let order = match (frame[4]["want"] == true, given) {
+                        (true, 0) => json!({"kind": "story", "key": "lone"}),
+                        (true, 1) => json!({"kind": "journey", "key": "j"}),
+                        _ => Value::Null,
+                    };
+                    given += usize::from(!order.is_null());
+                    json!({"order": order, "cancelled": []})
+                }
+                _ => json!({}),
+            };
+            let reply = json!([frame[0], frame[1], frame[2], "phx_reply", {"status": "ok", "response": response}]);
+            socket.send(Message::text(reply.to_string())).unwrap();
+        }
+    });
+    url
+}
+
+fn example(dir: &std::path::Path, events: &str) -> String {
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/example/factory.json")).unwrap()).unwrap();
+    config["events"] = json!([events]);
+    let path = dir.join("factory.json");
+    std::fs::write(&path, config.to_string()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// Waits, for at most ten seconds, until `ready` says yes.
+fn wait(what: &str, ready: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Somewhere for the events to go, and what arrived there.
+fn ears() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let heard = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let ears = heard.clone();
+    let url = listen(move |event| {
+        ears.lock().unwrap().push(event);
+        json!({})
+    });
+    (url, heard)
+}
+
+#[test]
+fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
+    let dir = std::env::temp_dir().join(format!("harness-orders-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("factory.db");
+    let (events, heard) = ears();
+
+    // The order book, on a Phoenix channel: one story and one journey to give out, and a switch to cancel the journey.
+    let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let told = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cancel = Arc::new(Mutex::new(false));
+    let orders = book(asked.clone(), told.clone(), cancel.clone());
+
+    let _serve = harness(&["serve", &example(&dir, &events), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "2"]);
+    let port_file = dir.join("factory.db.port");
+    wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
+    let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
+    let _work = harness(&["work", "--url", &url, "--free", "coder=1"]);
+
+    // Orders are any grain: a story on its own, and a journey whose story the plant issues itself.
+    until(&format!("{url}/travelers/lone"), at("dev", "waiting"));
+    until(&format!("{url}/travelers/s1"), at("dev", "waiting"));
+    // With two orders open it asks for no more, and says what it holds.
+    wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["want"] == false && a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop"));
+    assert_eq!(asked.lock().unwrap().iter().filter(|a| a["holding"] == json!([])).count(), 1, "it asked twice before it was answered");
+
+    // The lone story lands: the book is told it is done, and then the plant wants another.
+    ureq::post(&format!("{url}/travelers/lone/evidence")).send_json(json!({"evidence": [{"name": "landed"}]})).unwrap();
+    wait("lone reported done", || asked.lock().unwrap().iter().any(|a| a["done"] == json!(["lone"])));
+    wait("lone no longer reported", || asked.lock().unwrap().last().is_some_and(|a| a["done"] == json!([]) && a["want"] == true));
+
+    // Every change was said on the channel too, and the plant asked only when it had news.
+    assert!(told.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "lone" && e["plant"] == "laptop"));
+    let asks = asked.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(asked.lock().unwrap().len(), asks, "it asked again with nothing new to say");
+
+    // The book cancels the journey: the plant drops it and its story, and says so.
+    *cancel.lock().unwrap() = true;
+    wait("j and s1 dropped", || get(&format!("{url}/travelers")).is_some_and(|all| all.as_array().unwrap().iter().all(|t| t["key"] == "lone")));
+    wait("the drop was posted", || heard.lock().unwrap().iter().any(|e| e["event"] == "dropped" && e["key"] == "s1" && e["plant"] == "laptop"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_journey_is_built_from_its_story_by_shell_hooks_and_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("harness-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("factory.db");
+    let db = db.to_str().unwrap();
+    let (events, heard) = ears();
+    let config_path = example(&dir, &events);
+    let config_path = config_path.as_str();
+
+    let port = free_port().to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
+    until(&format!("{url}/config"), |_| true);
+
+    // Only the journey is placed. A place the factory cannot make is refused with the reason.
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "journey", "key": "j", "station": "backlog"})).unwrap();
+    let refused = ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "poem", "key": "p", "station": "backlog"}));
+    assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
+
+    let _work = harness(&["work", "--url", &url, "--name", "loop-a", "--free", "coder=1"]);
+
+    // Its story is issued from the parts command, built by the perform command, and waits to land.
+    let s1 = until(&format!("{url}/travelers/s1"), at("dev", "waiting"));
+    let evidence = s1["traveler"]["evidence"].as_array().unwrap();
+    let said = |name: &str| evidence.iter().filter(|e| e["name"] == name).map(|e| e["verdict"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // The check command overruled the first test, so code ran twice.
+    assert_eq!(said("code"), ["done", "done"]);
+    assert_eq!(said("test"), ["done", "failed", "done"]);
+    assert!(evidence.iter().any(|e| e["name"] == "sarif" && e["pointer"] == "reports/tests.sarif"));
+    assert!(evidence.iter().all(|e| e["at"].as_u64().unwrap() > 0));
+    assert_eq!(get(&format!("{url}/travelers/j")).unwrap()["traveler"]["station"], "backlog");
+
+    // The outside world says it landed. Now the journey is built.
+    ureq::post(&format!("{url}/travelers/s1/evidence")).send_json(json!({"evidence": [{"name": "landed", "verdict": "done", "pointer": "commit abc123"}]})).unwrap();
+    let j = until(&format!("{url}/travelers/j"), at("dev", "waiting"));
+
+    // Everything was said to whoever listens.
+    let started = Instant::now();
+    while !heard.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "j" && e["traveler"]["station"] == "dev") {
+        assert!(started.elapsed() < Duration::from_secs(10), "the journey reaching dev was never posted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The travelers are on disk: a factory started again has them as they were.
+    drop(serve);
+    let port = free_port().to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let _serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
+    let again = until(&format!("{url}/travelers/j"), |_| true);
+    assert_eq!(again["traveler"], j["traveler"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stand-in for the server: its OAuth endpoints and its socket, on one address as the real one has them.
+/// Gives what each request's form or JSON held, by path, and the `x-cms-token` a socket was dialed with.
+#[allow(clippy::type_complexity)]
+fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    let header = Arc::new(Mutex::new(None::<String>));
+    let saw = header.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut probe = [0u8; 4];
+            if stream.peek(&mut probe).is_ok_and(|_| &probe == b"GET ") {
+                let saw = saw.clone();
+                std::thread::spawn(move || {
+                    let socket = tungstenite::accept_hdr(stream, |request: &tungstenite::handshake::server::Request, response| {
+                        *saw.lock().unwrap() = request.headers().get("x-cms-token").map(|v| v.to_str().unwrap().to_string());
+                        Ok(response)
+                    });
+                    // Held open until the plant goes away.
+                    while socket.as_ref().is_ok_and(|_| true) {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                });
+                continue;
+            }
+            let mut reader = BufReader::new(&stream);
+            let (mut first, mut length) = (String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let (path, body) = (first.split_whitespace().nth(1).unwrap().to_string(), String::from_utf8_lossy(&body).to_string());
+            let polls = log.lock().unwrap().iter().filter(|(p, b)| p == "/oauth/token" && b.contains("device_code")).count();
+            let (status, out) = match path.as_str() {
+                "/oauth/register" => ("200 OK", json!({"client_id": "client-1", "client_secret": "secret-1"})),
+                "/oauth/device/code" => ("200 OK", json!({"device_code": "dev-1", "user_code": "WXYZ", "verification_uri": "http://server/device", "interval": 0})),
+                // Not approved the first time it is asked; then a token that has already run out.
+                "/oauth/token" if body.contains("device_code") && polls == 0 => ("400 Bad Request", json!({"error": "authorization_pending"})),
+                "/oauth/token" if body.contains("device_code") => ("200 OK", json!({"access_token": "first", "refresh_token": "refresh-1", "expires_in": 1})),
+                "/oauth/token" if body.contains("refresh-1") => ("200 OK", json!({"access_token": "second", "expires_in": 3600})),
+                _ => ("404 Not Found", json!({"error": "not_found"})),
+            };
+            log.lock().unwrap().push((path, body));
+            let out = out.to_string();
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    (url, seen, header)
+}
+
+#[test]
+fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
+    let dir = std::env::temp_dir().join(format!("harness-sign-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state");
+    let (server, seen, header) = oauth();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_harness")).args(["sign-in", &server, "--state-dir", state.to_str().unwrap()]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    // The person is told where to go and the code; no token or secret is printed.
+    assert!(said.contains("Open http://server/device and enter the code WXYZ") && said.contains("Signed in"), "{said}");
+    assert!(!said.contains("first") && !said.contains("secret-1") && !said.contains("refresh-1"), "{said}");
+
+    // The credential is one file, for its owner only.
+    let file = std::fs::read_dir(&state).unwrap().next().unwrap().unwrap().path();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let held: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!((held["access_token"].as_str(), held["client_id"].as_str()), (Some("first"), Some("client-1")));
+    // The device id the server was given is a UUID, and the one kept.
+    let device = held["device_id"].as_str().unwrap();
+    assert_eq!(device.split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+    assert!(seen.lock().unwrap().iter().any(|(path, body)| path == "/oauth/device/code" && body.contains(device)));
+
+    // The plant dials the same server's socket with a token, refreshed because the first had run out.
+    let db = dir.join("factory.db");
+    let socket = format!("{}/socket/websocket", server.replace("http://", "ws://"));
+    let _serve = harness(&["serve", &example(&dir, "http://127.0.0.1:9/none"), "--db", db.to_str().unwrap(), "--port", "0", "--orders", &socket, "--topic", "plant:demo", "--state-dir", state.to_str().unwrap(), "--auth-header", "x-cms-token"]);
+    wait("the channel was dialed with the refreshed token", || header.lock().unwrap().as_deref() == Some("second"));
+    assert!(seen.lock().unwrap().iter().any(|(path, body)| path == "/oauth/token" && body.contains("grant_type=refresh_token")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
