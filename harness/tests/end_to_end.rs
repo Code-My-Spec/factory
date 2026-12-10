@@ -398,11 +398,10 @@ fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() 
     let perform = dir.join("perform.sh");
     std::fs::write(
         &perform,
-        format!("#!/bin/sh\nif [ \"$FACTORY_STEP\" = cut ]; then echo '{{\"messages\": [{{\"to\": \"foreman\", \"text\": \"which spoke?\"}}]}}'; else exec sh \"{}/example/perform.sh\"; fi\n", env!("CARGO_MANIFEST_DIR")),
+        format!("#!/bin/sh\nif [ \"$FACTORY_STEP\" = cut ]; then echo '{{\"messages\": [{{\"from\": \"mechanic\", \"to\": \"foreman\", \"text\": \"which spoke for w?\"}}]}}'; else exec sh \"{}/example/perform.sh\"; fi\n", env!("CARGO_MANIFEST_DIR")),
     )
     .unwrap();
-    // The foreman answers the work that asked. The answer is for whoever works where that work waits: the mechanic,
-    // who finishes the step it waits at.
+    // The foreman answers the mechanic, who says for itself that the wheel's step is done.
     let message = dir.join("message.py");
     std::fs::write(
         &message,
@@ -410,10 +409,10 @@ fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() 
 given = json.load(sys.stdin)
 m = given["message"]
 if m["to"] == "foreman":
-    print(json.dumps({"messages": [{"text": "the long one, for " + m["from"]}]}))
+    print(json.dumps({"messages": [{"text": "the long one"}]}))
 else:
-    assert (given["worker"], m["to"], m["reply_to"]) == ("mechanic", "work:w", "m-1"), given
-    print(json.dumps({"evidence": [{"key": given["traveler"]["key"], "name": given["waiting_at"], "verdict": "done", "note": m["text"]}]}))
+    assert (m["to"], m["from"], m["reply_to"]) == ("mechanic", "foreman", "m-1"), given
+    print(json.dumps({"evidence": [{"key": "w", "name": "cut", "verdict": "done", "note": m["text"]}]}))
 "#,
     )
     .unwrap();
@@ -441,7 +440,7 @@ else:
     until(&format!("{url}/travelers/w"), at("packed", "waiting"));
     let wheel = get(&format!("{url}/travelers/w")).unwrap();
     let cut: Vec<&Value> = wheel["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "cut").collect();
-    assert_eq!((cut.len(), &cut[0]["note"]), (1, &json!("the long one, for work:w")), "{wheel}");
+    assert_eq!((cut.len(), &cut[0]["note"]), (1, &json!("the long one")), "{wheel}");
     // The plant keeps none of it: each message was handled once, and the server told it was read.
     wait("both read", || told.lock().unwrap().iter().filter(|said| !said["read"].is_null()).map(|said| said["read"].to_string()).collect::<std::collections::BTreeSet<_>>().len() == 2);
     assert_eq!(get(&format!("{url}/messages")).unwrap(), json!([]));

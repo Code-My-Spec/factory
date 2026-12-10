@@ -27,10 +27,10 @@
 //!
 //! Messages are the server's: it keeps every one, and the plant keeps none. `POST /messages` sends one up
 //! as `send` (`to`, `text`, and `from`, `reply_to` where it has them); a hook's answer may carry `messages`,
-//! and one a step sends is from its work, `work:<key>`, unless it says otherwise. The server pushes each
-//! `message` for this plant, again at every join until the plant pushes `read` with its id. One to a worker
-//! a loop works as, or to `work:<key>` (then for the worker of the station that traveler waits at), is
-//! given to the `message` hook; what the hook replies is sent, and what it decides about a traveler it says
+//! a step's or a message hook's. The server pushes each `message` for this plant, again at every join
+//! until the plant pushes `read` with its id. One to a worker a loop works as is given to the `message`
+//! hook. Messages are between workers: what a step's worker should know of its traveler is evidence on it.
+//! Of the hook: what the hook replies is sent, and what it decides about a traveler it says
 //! itself, as evidence with the traveler's `key`. A plant with no server has no messages. A plant whose channel is down is a plant the server
 //! may give up on: it finds out what is no longer its own when it joins again.
 //!
@@ -74,7 +74,7 @@ struct Commands {
     check: Vec<String>,
     /// In: traveler. Out: a list of kind and key.
     parts: Vec<String>,
-    /// In: message, and traveler and waiting_at (the step it waits at) where the message is to a work. Out: messages (replies), evidence (each with the `key` of a traveler).
+    /// In: message. Out: messages (replies), evidence (each with the `key` of a traveler).
     /// Run for a message to one of the workers a loop works as; the message is read once it has run.
     #[serde(default)]
     message: Vec<String>,
@@ -448,21 +448,12 @@ impl App {
                     if *taken > stale {
                         continue;
                     }
-                    // One to a work is for the worker of the station that work waits at.
-                    let to = message["to"].as_str().unwrap_or_default();
-                    let traveler = to.strip_prefix("work:").and_then(|key| self.factory.get(key));
-                    let worker = match traveler {
-                        Some(t) if t.station == HOLD => self.factory.config.hold.worker.clone(),
-                        Some(t) => self.factory.config.station(&t.station).and_then(|s| s.worker.clone()),
-                        None => Some(to.to_string()),
-                    };
-                    let Some(worker) = worker.filter(|w| left.get(w).is_some_and(|n| *n > 0)) else { continue };
-                    let waiting_at = traveler.and_then(|t| match self.factory.at(t) {
-                        factory::At::Step(name) => Some(name),
-                        _ => None,
-                    });
-                    given.push(json!({ "message": message, "worker": worker, "traveler": traveler, "waiting_at": waiting_at }));
-                    *left.entry(worker).or_default() -= 1;
+                    let to = message["to"].as_str().unwrap_or_default().to_string();
+                    if !left.get(&to).is_some_and(|n| *n > 0) {
+                        continue;
+                    }
+                    given.push(json!({ "message": message }));
+                    *left.entry(to).or_default() -= 1;
                     self.inbox[i].1 = at;
                 }
                 json!(given)
@@ -703,7 +694,7 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
                 free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
             };
             for given in post(&format!("{url}/messages/pull"), json!({ "free": left })).ok().and_then(|g| g.as_array().cloned()).unwrap_or_default() {
-                let worker = given["worker"].as_str().unwrap_or_default().to_string();
+                let worker = given["message"]["to"].as_str().unwrap_or_default().to_string();
                 *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker.clone()).or_default() += 1;
                 let (url, hooks, busy) = (url.to_string(), hooks.clone(), busy.clone());
                 std::thread::spawn(move || {
@@ -751,12 +742,8 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
     let key = claim["traveler"]["key"].as_str().unwrap_or_default().to_string();
     let run = claim["traveler"]["run"].clone();
     let at = format!("{url}/travelers/{key}");
-    // What a step sends is from its work, unless it says otherwise: the answer comes back to the work.
     let send = |said: &Value| {
-        for mut message in said["messages"].as_array().cloned().unwrap_or_default() {
-            if message["from"].is_null() {
-                message["from"] = json!(format!("work:{key}"));
-            }
+        for message in said["messages"].as_array().cloned().unwrap_or_default() {
             if let Err(why) = post(&format!("{url}/messages"), message) {
                 eprintln!("{key}: a message was not sent: {why}");
             }
