@@ -73,8 +73,8 @@ fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
     url
 }
 
-/// An order book on a Phoenix channel, for one plant. It gives out a lone story, then a journey,
-/// and pushes `cancelled` for the journey once `cancel` is set.
+/// An order book on a Phoenix channel, for one plant. It gives out a lone wheel, then a bike,
+/// and pushes `cancelled` for the bike once `cancel` is set.
 fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc<Mutex<bool>>) -> String {
     use tungstenite::Message;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,8 +109,8 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
                         std::thread::sleep(Duration::from_millis(300));
                     }
                     let order = match (frame[4]["want"] == true, given) {
-                        (true, 0) => json!({"kind": "story", "key": "lone"}),
-                        (true, 1) => json!({"kind": "journey", "key": "j"}),
+                        (true, 0) => json!({"kind": "wheel", "key": "lone"}),
+                        (true, 1) => json!({"kind": "bike", "key": "j"}),
                         _ => Value::Null,
                     };
                     given += usize::from(!order.is_null());
@@ -160,7 +160,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     let db = dir.join("factory.db");
     let (events, heard) = ears();
 
-    // The order book, on a Phoenix channel: one story and one journey to give out, and a switch to cancel the journey.
+    // The order book, on a Phoenix channel: one wheel and one bike to give out, and a switch to cancel the bike.
     let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
     let told = Arc::new(Mutex::new(Vec::<Value>::new()));
     let cancel = Arc::new(Mutex::new(false));
@@ -170,17 +170,17 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     let port_file = dir.join("factory.db.port");
     wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
     let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
-    let _work = harness(&["work", "--url", &url, "--free", "coder=1"]);
+    let _work = harness(&["work", "--url", &url, "--free", "mechanic=1"]);
 
-    // Orders are any grain: a story on its own, and a journey whose story the plant issues itself.
-    until(&format!("{url}/travelers/lone"), at("dev", "waiting"));
-    until(&format!("{url}/travelers/s1"), at("dev", "waiting"));
+    // Orders are any grain: a wheel on its own, and a bike whose wheel the plant issues itself.
+    until(&format!("{url}/travelers/lone"), at("packed", "waiting"));
+    until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
     // With two orders open it asks for no more, and says what it holds.
     wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["want"] == false && a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop"));
     assert_eq!(asked.lock().unwrap().iter().filter(|a| a["holding"] == json!([])).count(), 1, "it asked twice before it was answered");
 
-    // The lone story lands: the book is told it is done, and then the plant wants another.
-    ureq::post(&format!("{url}/travelers/lone/evidence")).send_json(json!({"evidence": [{"name": "landed"}]})).unwrap();
+    // The lone wheel is boxed: the book is told it is done, and then the plant wants another.
+    ureq::post(&format!("{url}/travelers/lone/evidence")).send_json(json!({"evidence": [{"name": "boxed"}]})).unwrap();
     wait("lone reported done", || asked.lock().unwrap().iter().any(|a| a["done"] == json!(["lone"])));
     wait("lone no longer reported", || asked.lock().unwrap().last().is_some_and(|a| a["done"] == json!([]) && a["want"] == true));
 
@@ -190,7 +190,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(asked.lock().unwrap().len(), asks, "it asked again with nothing new to say");
 
-    // The book cancels the journey: the plant drops it and its story, and says so.
+    // The book cancels the bike: the plant drops it and its wheel, and says so.
     *cancel.lock().unwrap() = true;
     wait("j and s1 dropped", || get(&format!("{url}/travelers")).is_some_and(|all| all.as_array().unwrap().iter().all(|t| t["key"] == "lone")));
     // What the book says about a traveler is recorded on it, once.
@@ -202,7 +202,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
 }
 
 #[test]
-fn a_journey_is_built_from_its_story_by_shell_hooks_and_survives_a_restart() {
+fn a_bike_is_built_from_its_wheel_by_shell_hooks_and_survives_a_restart() {
     let dir = std::env::temp_dir().join(format!("harness-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("factory.db");
@@ -216,32 +216,32 @@ fn a_journey_is_built_from_its_story_by_shell_hooks_and_survives_a_restart() {
     let serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
     until(&format!("{url}/config"), |_| true);
 
-    // Only the journey is placed. A place the factory cannot make is refused with the reason.
-    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "journey", "key": "j", "station": "backlog"})).unwrap();
-    let refused = ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "poem", "key": "p", "station": "backlog"}));
+    // Only the bike is placed. A place the factory cannot make is refused with the reason.
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "bike", "key": "j", "station": "orders"})).unwrap();
+    let refused = ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "poem", "key": "p", "station": "orders"}));
     assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
 
-    let _work = harness(&["work", "--url", &url, "--name", "loop-a", "--free", "coder=1"]);
+    let _work = harness(&["work", "--url", &url, "--name", "loop-a", "--free", "mechanic=1"]);
 
-    // Its story is issued from the parts command, built by the perform command, and waits to land.
-    let s1 = until(&format!("{url}/travelers/s1"), at("dev", "waiting"));
+    // Its wheel is issued from the parts command, made by the perform command, and waits to be boxed.
+    let s1 = until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
     let evidence = s1["traveler"]["evidence"].as_array().unwrap();
     let said = |name: &str| evidence.iter().filter(|e| e["name"] == name).map(|e| e["verdict"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    // The check command overruled the first test, so code ran twice.
-    assert_eq!(said("code"), ["done", "done"]);
-    assert_eq!(said("test"), ["done", "failed", "done"]);
-    assert!(evidence.iter().any(|e| e["name"] == "sarif" && e["pointer"] == "reports/tests.sarif"));
+    // The check command overruled the first measure, so cut ran twice.
+    assert_eq!(said("cut"), ["done", "done"]);
+    assert_eq!(said("measure"), ["done", "failed", "done"]);
+    assert!(evidence.iter().any(|e| e["name"] == "measurements" && e["pointer"] == "reports/measurements.json"));
     assert!(evidence.iter().all(|e| e["at"].as_u64().unwrap() > 0));
-    assert_eq!(get(&format!("{url}/travelers/j")).unwrap()["traveler"]["station"], "backlog");
+    assert_eq!(get(&format!("{url}/travelers/j")).unwrap()["traveler"]["station"], "orders");
 
-    // The outside world says it landed. Now the journey is built.
-    ureq::post(&format!("{url}/travelers/s1/evidence")).send_json(json!({"evidence": [{"name": "landed", "verdict": "done", "pointer": "commit abc123"}]})).unwrap();
-    let j = until(&format!("{url}/travelers/j"), at("dev", "waiting"));
+    // The outside world says it is boxed. Now the bike is made.
+    ureq::post(&format!("{url}/travelers/s1/evidence")).send_json(json!({"evidence": [{"name": "boxed", "verdict": "done", "pointer": "label abc123"}]})).unwrap();
+    let j = until(&format!("{url}/travelers/j"), at("packed", "waiting"));
 
     // Everything was said to whoever listens.
     let started = Instant::now();
-    while !heard.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "j" && e["traveler"]["station"] == "dev") {
-        assert!(started.elapsed() < Duration::from_secs(10), "the journey reaching dev was never posted");
+    while !heard.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "j" && e["traveler"]["station"] == "packed") {
+        assert!(started.elapsed() < Duration::from_secs(10), "the bike reaching packed was never posted");
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -256,7 +256,7 @@ fn a_journey_is_built_from_its_story_by_shell_hooks_and_survives_a_restart() {
 }
 
 /// A stand-in for the server: its OAuth endpoints and its socket, on one address as the real one has them.
-/// Gives what each request's form or JSON held, by path, and the `x-cms-token` a socket was dialed with.
+/// Gives what each request's form or JSON held, by path, and the `x-plant-token` a socket was dialed with.
 #[allow(clippy::type_complexity)]
 fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -272,7 +272,7 @@ fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<Strin
                 let saw = saw.clone();
                 std::thread::spawn(move || {
                     let socket = tungstenite::accept_hdr(stream, |request: &tungstenite::handshake::server::Request, response| {
-                        *saw.lock().unwrap() = request.headers().get("x-cms-token").map(|v| v.to_str().unwrap().to_string());
+                        *saw.lock().unwrap() = request.headers().get("x-plant-token").map(|v| v.to_str().unwrap().to_string());
                         Ok(response)
                     });
                     // Held open until the plant goes away.
@@ -343,7 +343,7 @@ fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
     // The plant dials the same server's socket with a token, refreshed because the first had run out.
     let db = dir.join("factory.db");
     let socket = format!("{}/socket/websocket", server.replace("http://", "ws://"));
-    let _serve = harness(&["serve", &example(&dir, "http://127.0.0.1:9/none"), "--db", db.to_str().unwrap(), "--port", "0", "--orders", &socket, "--topic", "plant:demo", "--state-dir", state.to_str().unwrap(), "--auth-header", "x-cms-token"]);
+    let _serve = harness(&["serve", &example(&dir, "http://127.0.0.1:9/none"), "--db", db.to_str().unwrap(), "--port", "0", "--orders", &socket, "--topic", "plant:demo", "--state-dir", state.to_str().unwrap(), "--auth-header", "x-plant-token"]);
     wait("the channel was dialed with the refreshed token", || header.lock().unwrap().as_deref() == Some("second"));
     assert!(seen.lock().unwrap().iter().any(|(path, body)| path == "/oauth/token" && body.contains("grant_type=refresh_token")));
     let _ = std::fs::remove_dir_all(&dir);

@@ -5,7 +5,7 @@
 //!                 [--name plant] [--orders <ws url> --topic <topic>] [--open 2]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
-//!   harness work  [--url http://127.0.0.1:7879] [--name loop] --free coder=2 ...
+//!   harness work  [--url http://127.0.0.1:7879] [--name loop] --free mechanic=2 ...
 //!
 //! `serve` is the factory: one per project, beside the repository. `work` is a
 //! loop that asks it for work and runs the steps.

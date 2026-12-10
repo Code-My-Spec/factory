@@ -173,9 +173,12 @@ fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
         form(
             "/place",
             &[],
-            "<label>Kind <input name=\"kind\"></label><label>Key <input name=\"key\"></label>\
-             <label>Station <input name=\"station\" value=\"backlog\"></label>\
-             <label>After <input name=\"after\" placeholder=\"key:evidence\"></label><button>Place</button>"
+            &format!(
+                "<label>Kind <input name=\"kind\"></label><label>Key <input name=\"key\"></label>\
+                 <label>Station <input name=\"station\" value=\"{}\"></label>\
+                 <label>After <input name=\"after\" placeholder=\"key:evidence\"></label><button>Place</button>",
+                esc(&f.config.lines[0].stations[0].name)
+            )
         )
     );
 
