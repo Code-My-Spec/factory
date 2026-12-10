@@ -83,7 +83,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
-        let (mut given, mut pushed) = (0, false);
+        let (mut given, mut pushed, mut sent) = (0, false, 0);
         loop {
             if *cancel.lock().unwrap() && !pushed {
                 pushed = true;
@@ -116,15 +116,26 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
                     given += usize::from(!order.is_null());
                     json!({"order": order, "cancelled": []})
                 }
-                // A message is kept by the server, which says its id and thread; here it is answered at once.
-                "send" => json!({"id": "m-1", "thread": "t-1"}),
+                // The server keeps every message: it says the id it gave it, and pushes it to whom it is for.
+                "send" => {
+                    sent += 1;
+                    json!({"id": format!("m-{sent}"), "thread": "t-1"})
+                }
+                "read" => {
+                    told.lock().unwrap().push(json!({"read": frame[4]["id"]}));
+                    continue;
+                }
                 _ => json!({}),
             };
             let reply = json!([frame[0], frame[1], frame[2], "phx_reply", {"status": "ok", "response": response}]);
             socket.send(Message::text(reply.to_string())).unwrap();
             if frame[3] == "send" {
-                let answer = json!({"id": "m-2", "from": "support", "to": "mechanic", "thread": "t-1", "reply_to": "m-1", "text": "true it first"});
-                socket.send(Message::text(json!([null, null, "plant:demo", "message", answer]).to_string())).unwrap();
+                let mut kept = frame[4].clone();
+                kept["id"] = json!(format!("m-{sent}"));
+                // Pushed twice, as at a second join before it was read: it is handled once.
+                for _ in 0..2 {
+                    socket.send(Message::text(json!([null, null, "plant:demo", "message", kept]).to_string())).unwrap();
+                }
             }
         }
     });
@@ -198,14 +209,9 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(asked.lock().unwrap().len(), asks, "it asked again with nothing new to say");
 
-    // A message goes through the server, which names it; the answer comes back on its thread, about the same traveler.
-    ureq::post(&format!("{url}/messages")).send_json(json!({"from": "mechanic", "to": "support", "text": "it wobbles", "about": "lone"})).unwrap();
-    wait("the message was sent and answered", || {
-        get(&format!("{url}/messages")).is_some_and(|all| {
-            let all: Vec<(Value, Value, Value)> = all.as_array().unwrap().iter().map(|m| (m["id"].clone(), m["state"].clone(), m["about"].clone())).collect();
-            all == [(json!("m-1"), json!("sent"), json!("lone")), (json!("m-2"), json!("new"), json!("lone"))]
-        })
-    });
+    // A message goes up to the server, which keeps it. One for a worker no loop here works as waits, unread.
+    ureq::post(&format!("{url}/messages")).send_json(json!({"from": "mechanic", "to": "support", "text": "it wobbles"})).unwrap();
+    wait("the message came back for support", || get(&format!("{url}/messages")).is_some_and(|all| all == json!([{"id": "m-1", "from": "mechanic", "to": "support", "text": "it wobbles"}])));
 
     // The book cancels the bike: the plant drops it and its wheel, and says so.
     *cancel.lock().unwrap() = true;
@@ -392,10 +398,11 @@ fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() 
     let perform = dir.join("perform.sh");
     std::fs::write(
         &perform,
-        format!("#!/bin/sh\nif [ \"$FACTORY_STEP\" = cut ]; then echo '{{\"messages\": [{{\"from\": \"mechanic\", \"to\": \"foreman\", \"text\": \"which spoke?\"}}]}}'; else exec sh \"{}/example/perform.sh\"; fi\n", env!("CARGO_MANIFEST_DIR")),
+        format!("#!/bin/sh\nif [ \"$FACTORY_STEP\" = cut ]; then echo '{{\"messages\": [{{\"to\": \"foreman\", \"text\": \"which spoke?\"}}]}}'; else exec sh \"{}/example/perform.sh\"; fi\n", env!("CARGO_MANIFEST_DIR")),
     )
     .unwrap();
-    // The foreman answers. The mechanic, answered, finishes the step of the traveler the question was about.
+    // The foreman answers the work that asked. The answer is for whoever works where that work waits: the mechanic,
+    // who finishes the step it waits at.
     let message = dir.join("message.py");
     std::fs::write(
         &message,
@@ -403,11 +410,10 @@ fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() 
 given = json.load(sys.stdin)
 m = given["message"]
 if m["to"] == "foreman":
-    print(json.dumps({"messages": [{"text": "the long one"}]}))
+    print(json.dumps({"messages": [{"text": "the long one, for " + m["from"]}]}))
 else:
-    asked = [t["text"] for t in given["thread"] if t["out"]]
-    assert given["traveler"]["key"] == m["about"]
-    print(json.dumps({"evidence": [{"key": m["about"], "name": given["waiting_at"], "verdict": "done", "note": m["text"] + " / " + asked[0]}]}))
+    assert (given["worker"], m["to"], m["reply_to"]) == ("mechanic", "work:w", "m-1"), given
+    print(json.dumps({"evidence": [{"key": given["traveler"]["key"], "name": given["waiting_at"], "verdict": "done", "note": m["text"]}]}))
 "#,
     )
     .unwrap();
@@ -415,7 +421,16 @@ else:
     config["hooks"]["message"] = json!(["python3", message]);
     std::fs::write(dir.join("factory.json"), config.to_string()).unwrap();
     let db = dir.join("factory.db");
-    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", db.to_str().unwrap(), "--port", "0"]);
+    // With no server there are no messages: they are the server's to keep.
+    let _alone = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", dir.join("alone.db").to_str().unwrap(), "--port", "0"]);
+    let alone = dir.join("alone.db.port");
+    wait("the port file", || std::fs::read_to_string(&alone).is_ok_and(|port| !port.is_empty()));
+    let refused = ureq::post(&format!("http://127.0.0.1:{}/messages", std::fs::read_to_string(&alone).unwrap())).send_json(json!({"to": "foreman", "text": "hello"}));
+    assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
+
+    let told = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let orders = book(Arc::new(Mutex::new(vec![])), told.clone(), Arc::new(Mutex::new(false)));
+    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "0"]);
     let port_file = dir.join("factory.db.port");
     wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
     let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
@@ -426,12 +441,9 @@ else:
     until(&format!("{url}/travelers/w"), at("packed", "waiting"));
     let wheel = get(&format!("{url}/travelers/w")).unwrap();
     let cut: Vec<&Value> = wheel["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "cut").collect();
-    assert_eq!((cut.len(), &cut[0]["note"]), (1, &json!("the long one / which spoke?")), "{wheel}");
-    // Nothing of the conversation is on the traveler: it is in the messages, each read, on one thread, about the wheel.
-    assert!(!wheel["traveler"]["evidence"].as_array().unwrap().iter().any(|e| e["name"] == "message"));
-    let messages = get(&format!("{url}/messages")).unwrap();
-    let said: Vec<(&str, &str, &str, bool)> = messages.as_array().unwrap().iter().map(|m| (m["to"].as_str().unwrap(), m["text"].as_str().unwrap(), m["state"].as_str().unwrap(), m["about"] == "w")).collect();
-    assert_eq!(said, [("foreman", "which spoke?", "sent", true), ("foreman", "which spoke?", "read", true), ("mechanic", "the long one", "sent", false), ("mechanic", "the long one", "read", true)]);
-    assert!(messages.as_array().unwrap().iter().all(|m| m["thread"] == "local-1"), "{messages}");
+    assert_eq!((cut.len(), &cut[0]["note"]), (1, &json!("the long one, for work:w")), "{wheel}");
+    // The plant keeps none of it: each message was handled once, and the server told it was read.
+    wait("both read", || told.lock().unwrap().iter().filter(|said| !said["read"].is_null()).map(|said| said["read"].to_string()).collect::<std::collections::BTreeSet<_>>().len() == 2);
+    assert_eq!(get(&format!("{url}/messages")).unwrap(), json!([]));
     let _ = std::fs::remove_dir_all(&dir);
 }

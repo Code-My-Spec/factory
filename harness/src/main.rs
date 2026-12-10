@@ -25,12 +25,13 @@
 //! An order is a `kind`, a `key` and, where whoever ordered it said something, a `note`, kept on the traveler.
 //! Each `take` says what the plant `makes`: the kinds its routings name.
 //!
-//! Messages are the plant's own: `POST /messages` sends one (`to`, `text`; `about` names the traveler it
-//! concerns, kept here and not sent), and a hook's answer may carry `messages`. With a server they go up
-//! as `send` and come down as `message`, each acknowledged with `read` once its worker has had it; with
-//! none they are delivered to this plant's own workers. A message to a worker a loop works as is given
-//! to the `message` hook, with its thread; what the hook replies is sent, and what it decides about a
-//! traveler it says itself, as evidence with the traveler's `key`. A plant whose channel is down is a plant the server
+//! Messages are the server's: it keeps every one, and the plant keeps none. `POST /messages` sends one up
+//! as `send` (`to`, `text`, and `from`, `reply_to` where it has them); a hook's answer may carry `messages`,
+//! and one a step sends is from its work, `work:<key>`, unless it says otherwise. The server pushes each
+//! `message` for this plant, again at every join until the plant pushes `read` with its id. One to a worker
+//! a loop works as, or to `work:<key>` (then for the worker of the station that traveler waits at), is
+//! given to the `message` hook; what the hook replies is sent, and what it decides about a traveler it says
+//! itself, as evidence with the traveler's `key`. A plant with no server has no messages. A plant whose channel is down is a plant the server
 //! may give up on: it finds out what is no longer its own when it joins again.
 //!
 //! `sign-in` signs this machine in to that server by the OAuth device grant.
@@ -73,8 +74,7 @@ struct Commands {
     check: Vec<String>,
     /// In: traveler. Out: a list of kind and key.
     parts: Vec<String>,
-    /// In: message, thread (every message kept of its thread), and traveler and waiting_at (the step it waits at)
-    /// where the message is about a traveler. Out: messages (replies), evidence (each with the `key` of a traveler).
+    /// In: message, and traveler and waiting_at (the step it waits at) where the message is to a work. Out: messages (replies), evidence (each with the `key` of a traveler).
     /// Run for a message to one of the workers a loop works as; the message is read once it has run.
     #[serde(default)]
     message: Vec<String>,
@@ -158,6 +158,12 @@ struct App {
     events: mpsc::Sender<Value>,
     /// The same events, for the channel to the order book, when there is one.
     up: Option<mpsc::Sender<Value>>,
+    /// Messages on their way: to the server, pushed here and not yet read (each with when a worker took it),
+    /// read and not yet acknowledged, and those read since this plant started. None is kept: the server has them all.
+    outbox: Vec<Value>,
+    inbox: Vec<(Value, u64)>,
+    acks: Vec<String>,
+    read: std::collections::HashSet<String>,
 }
 
 /// The one hook the factory itself asks: what an assembly is made of.
@@ -201,8 +207,7 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
 
     let db = rusqlite::Connection::open(db_path).map_err(|e| format!("{db_path}: {e}"))?;
     // orders: the travelers this plant took from the order book, until the book knows they are finished.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS travelers (key TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS orders (key TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS messages (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, thread TEXT, about TEXT, out INTEGER NOT NULL, state TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL);")
+    db.execute_batch("CREATE TABLE IF NOT EXISTS travelers (key TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS orders (key TEXT PRIMARY KEY);")
         .map_err(|e| e.to_string())?;
     let travelers: Vec<Traveler> = {
         let mut rows = db.prepare("SELECT body FROM travelers").map_err(|e| e.to_string())?;
@@ -232,6 +237,10 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
         timeout,
         events,
         up: None,
+        outbox: vec![],
+        inbox: vec![],
+        acks: vec![],
+        read: Default::default(),
     }));
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| format!("port {port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -300,7 +309,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
     // Whether there may be news for the book; kept while a take is unanswered, so two are never in flight.
     let mut ask = false;
     // Messages on their way to the server, by the push that carries each.
-    let mut sending = HashMap::<String, i64>::new();
+    let mut sending = HashMap::<String, Value>::new();
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
@@ -310,8 +319,8 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                     "phx_reply" if reference == join && payload["status"] == "ok" => (joined, ask) = (true, true),
                     "phx_reply" if reference == join => return Err(format!("the join of {topic} was refused: {}", payload["response"])),
                     "phx_reply" if sending.contains_key(reference) => {
-                        if let Some(n) = sending.remove(reference) {
-                            lock().sent(n, payload)?;
+                        if let Some(message) = sending.remove(reference).filter(|_| payload["status"] != "ok") {
+                            eprintln!("the server refused a message to {}: {}", message["to"], payload["response"]);
                         }
                     }
                     "phx_reply" => {
@@ -342,20 +351,16 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
             }
         }
         if joined {
-            // Messages go up as they are queued, and each one a worker has read is acknowledged, so it is not pushed again.
-            let (queued, read) = {
-                let app = lock();
-                (app.messages("out = 1 AND state = 'queued'")?, app.messages("out = 0 AND state = 'read'")?)
+            // Messages go up, and each one a worker has read is acknowledged, so the server does not push it again.
+            let (out, acks) = {
+                let mut app = lock();
+                (std::mem::take(&mut app.outbox), std::mem::take(&mut app.acks))
             };
-            for message in queued {
-                let n = message["n"].as_i64().unwrap_or_default();
-                if !sending.values().any(|sent| *sent == n) {
-                    sending.insert(push(&mut socket, topic, "send", message)?, n);
-                }
+            for message in out {
+                sending.insert(push(&mut socket, topic, "send", message.clone())?, message);
             }
-            for message in read {
-                push(&mut socket, topic, "read", json!({ "id": message["id"] }))?;
-                lock().db.execute("UPDATE messages SET state = 'acked' WHERE n = ?1", [message["n"].as_i64()]).map_err(|e| e.to_string())?;
+            for id in acks {
+                push(&mut socket, topic, "read", json!({ "id": id }))?;
             }
         }
         if joined && ask && awaiting.is_empty() {
@@ -423,52 +428,49 @@ impl App {
         let before = self.bodies();
         let out = match (method, path) {
             ("GET", ["config"]) => json!({ "factory": self.factory.config, "hooks": { "perform": self.hooks.perform, "check": self.hooks.check, "message": self.hooks.message } }),
-            ("GET", ["messages"]) => json!(self.messages("1 = 1")?),
-            // A message to send: `to`, `text`, and `from`, `thread`, `reply_to` where it has them. `about` names the
-            // traveler it concerns; it is kept here with the message and is not sent.
+            ("GET", ["messages"]) => json!(self.inbox.iter().map(|(message, _)| message).collect::<Vec<_>>()),
             ("POST", ["messages"]) => {
                 field(body, "to")?;
                 field(body, "text")?;
-                let mut sent = body.clone();
-                let about = sent.as_object_mut().and_then(|m| m.remove("about")).and_then(|a| a.as_str().map(str::to_string));
-                self.db
-                    .execute("INSERT INTO messages (thread, about, out, state, body) VALUES (?1, ?2, 1, 'queued', ?3)", rusqlite::params![body["thread"].as_str(), about, sent.to_string()])
-                    .map_err(|e| e.to_string())?;
-                let n = self.db.last_insert_rowid();
-                // With no server to carry it, a message is delivered here, to this plant's own workers.
                 if self.up.is_none() {
-                    self.sent(n, &json!({"status": "ok", "response": {"id": format!("local-{n}"), "thread": body["thread"].as_str().map_or(format!("local-{n}"), str::to_string)}}))?;
-                    let mut wire = self.messages(&format!("n = {n}"))?.remove(0);
-                    wire["id"] = json!(format!("local-{n}-in"));
-                    self.received(&wire)?;
+                    return Err("this plant has no server, and messages are the server's to keep and carry".into());
                 }
-                json!({ "n": n })
+                self.outbox.push(body.clone());
+                json!({})
             }
-            // Messages to the workers with a free hand, each with its thread. One taken and not read in `timeout` is given again.
+            // Messages for the workers with a free hand. One taken and not read in `timeout` is given again.
             ("POST", ["messages", "pull"]) => {
-                let free: BTreeMap<String, usize> = serde_json::from_value(body["free"].clone()).map_err(|e| format!("free: {e}"))?;
-                let mut left = free.clone();
+                let mut left: BTreeMap<String, usize> = serde_json::from_value(body["free"].clone()).map_err(|e| format!("free: {e}"))?;
+                let (at, stale) = (now(), now().saturating_sub(self.timeout));
                 let mut given = vec![];
-                for message in self.messages(&format!("out = 0 AND (state = 'new' OR (state = 'taken' AND taken < {}))", now().saturating_sub(self.timeout)))? {
-                    let Some(hands) = message["to"].as_str().and_then(|to| left.get_mut(to)).filter(|n| **n > 0) else { continue };
-                    *hands -= 1;
-                    self.db.execute("UPDATE messages SET state = 'taken', taken = ?1 WHERE n = ?2", rusqlite::params![now(), message["n"].as_i64()]).map_err(|e| e.to_string())?;
-                    let thread = match message["thread"].as_str() {
-                        Some(thread) => self.messages(&format!("thread = '{}'", thread.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()))?,
-                        None => vec![],
+                for i in 0..self.inbox.len() {
+                    let (message, taken) = &self.inbox[i];
+                    if *taken > stale {
+                        continue;
+                    }
+                    // One to a work is for the worker of the station that work waits at.
+                    let to = message["to"].as_str().unwrap_or_default();
+                    let traveler = to.strip_prefix("work:").and_then(|key| self.factory.get(key));
+                    let worker = match traveler {
+                        Some(t) if t.station == HOLD => self.factory.config.hold.worker.clone(),
+                        Some(t) => self.factory.config.station(&t.station).and_then(|s| s.worker.clone()),
+                        None => Some(to.to_string()),
                     };
-                    // The traveler it concerns, and the step that traveler waits at, where there are such.
-                    let traveler = message["about"].as_str().and_then(|key| self.factory.get(key));
+                    let Some(worker) = worker.filter(|w| left.get(w).is_some_and(|n| *n > 0)) else { continue };
                     let waiting_at = traveler.and_then(|t| match self.factory.at(t) {
                         factory::At::Step(name) => Some(name),
                         _ => None,
                     });
-                    given.push(json!({ "message": message, "thread": thread, "traveler": traveler, "waiting_at": waiting_at }));
+                    given.push(json!({ "message": message, "worker": worker, "traveler": traveler, "waiting_at": waiting_at }));
+                    *left.entry(worker).or_default() -= 1;
+                    self.inbox[i].1 = at;
                 }
                 json!(given)
             }
             ("POST", ["messages", id, "read"]) => {
-                self.db.execute("UPDATE messages SET state = 'read' WHERE id = ?1 AND out = 0", [id]).map_err(|e| e.to_string())?;
+                self.inbox.retain(|(message, _)| message["id"] != **id);
+                self.read.insert(id.to_string());
+                self.acks.push(id.to_string());
                 json!({})
             }
             ("GET", ["travelers"]) => json!(self.factory.travelers),
@@ -525,55 +527,13 @@ impl App {
         Ok(Some(out))
     }
 
-    /// The messages kept that match `where_`, oldest first: each as it came or went, with where it stands here.
-    fn messages(&self, where_: &str) -> Result<Vec<Value>, String> {
-        let mut rows = self.db.prepare(&format!("SELECT n, id, thread, about, out, state, body FROM messages WHERE {where_} ORDER BY n")).map_err(|e| e.to_string())?;
-        let found = rows.query_map([], |row| {
-            let mut message: Value = serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or(json!({}));
-            message["n"] = json!(row.get::<_, i64>(0)?);
-            message["id"] = json!(row.get::<_, Option<String>>(1)?);
-            message["thread"] = json!(row.get::<_, Option<String>>(2)?);
-            message["about"] = json!(row.get::<_, Option<String>>(3)?);
-            message["out"] = json!(row.get::<_, i64>(4)? == 1);
-            message["state"] = json!(row.get::<_, String>(5)?);
-            Ok(message)
-        });
-        found.and_then(|rows| rows.collect()).map_err(|e| e.to_string())
-    }
-
-    /// What the server said of the message `n` it was sent: its id and thread, or why it was refused.
-    fn sent(&mut self, n: i64, reply: &Value) -> Result<(), String> {
-        let said = &reply["response"];
-        let done = match reply["status"] == "ok" {
-            true => self.db.execute("UPDATE messages SET state = 'sent', id = ?1, thread = ?2 WHERE n = ?3", rusqlite::params![said["id"].as_str(), said["thread"].as_str(), n]),
-            false => self.db.execute("UPDATE messages SET state = ?1 WHERE n = ?2", rusqlite::params![format!("refused: {}", said["reason"].as_str().unwrap_or("no reason given")), n]),
-        };
-        done.map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    /// A message that came for one of this plant's workers. One the server sends again was not acknowledged: it is again.
+    /// A message the server pushed. One pushed again was not acknowledged: it is again, and not handled twice.
     fn received(&mut self, wire: &Value) -> Result<(), String> {
         let Some(id) = wire["id"].as_str() else { return Ok(()) };
-        let mut body = wire.clone();
-        for ours in ["n", "about", "out", "state"] {
-            body.as_object_mut().map(|m| m.remove(ours));
-        }
-        // What it concerns here is what it says it does, else what the message it answers, or its thread, concerned.
-        let said = wire["about"].as_str().map(str::to_string);
-        let about: Option<String> = said.or_else(|| self
-            .db
-            .query_row(
-                "SELECT about FROM messages WHERE about IS NOT NULL AND (id = ?1 OR thread = ?2) ORDER BY n DESC LIMIT 1",
-                rusqlite::params![wire["reply_to"].as_str(), wire["thread"].as_str()],
-                |row| row.get(0),
-            )
-            .ok());
-        let new = self
-            .db
-            .execute("INSERT OR IGNORE INTO messages (id, thread, about, out, state, body) VALUES (?1, ?2, ?3, 0, 'new', ?4)", rusqlite::params![id, wire["thread"].as_str(), about, body.to_string()])
-            .map_err(|e| e.to_string())?;
-        if new == 0 {
-            self.db.execute("UPDATE messages SET state = 'read' WHERE id = ?1 AND state = 'acked'", [id]).map_err(|e| e.to_string())?;
+        if self.read.contains(id) {
+            self.acks.push(id.to_string());
+        } else if !self.inbox.iter().any(|(message, _)| message["id"] == id) {
+            self.inbox.push((wire.clone(), 0));
         }
         Ok(())
     }
@@ -743,7 +703,7 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
                 free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
             };
             for given in post(&format!("{url}/messages/pull"), json!({ "free": left })).ok().and_then(|g| g.as_array().cloned()).unwrap_or_default() {
-                let worker = given["message"]["to"].as_str().unwrap_or_default().to_string();
+                let worker = given["worker"].as_str().unwrap_or_default().to_string();
                 *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker.clone()).or_default() += 1;
                 let (url, hooks, busy) = (url.to_string(), hooks.clone(), busy.clone());
                 std::thread::spawn(move || {
@@ -765,8 +725,8 @@ fn read(url: &str, hooks: &Commands, given: Value) {
         Err(why) => return eprintln!("message {}: {why}", message["id"]),
     };
     for mut reply in said["messages"].as_array().cloned().unwrap_or_default() {
-        // A reply answers the message, on its thread, to its sender, as the worker it was for, unless it says otherwise.
-        for (field, value) in [("reply_to", &message["id"]), ("thread", &message["thread"]), ("to", &message["from"]), ("from", &message["to"])] {
+        // A reply answers the message, to its sender, as the one it was for, unless it says otherwise.
+        for (field, value) in [("reply_to", &message["id"]), ("to", &message["from"]), ("from", &message["to"])] {
             if reply[field].is_null() {
                 reply[field] = value.clone();
             }
@@ -791,10 +751,12 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
     let key = claim["traveler"]["key"].as_str().unwrap_or_default().to_string();
     let run = claim["traveler"]["run"].clone();
     let at = format!("{url}/travelers/{key}");
-    // What a step sends is a message about this traveler: the answer finds its way back by that.
+    // What a step sends is from its work, unless it says otherwise: the answer comes back to the work.
     let send = |said: &Value| {
         for mut message in said["messages"].as_array().cloned().unwrap_or_default() {
-            message["about"] = json!(key);
+            if message["from"].is_null() {
+                message["from"] = json!(format!("work:{key}"));
+            }
             if let Err(why) = post(&format!("{url}/messages"), message) {
                 eprintln!("{key}: a message was not sent: {why}");
             }
