@@ -346,5 +346,22 @@ fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
     let _serve = harness(&["serve", &example(&dir, "http://127.0.0.1:9/none"), "--db", db.to_str().unwrap(), "--port", "0", "--orders", &socket, "--topic", "plant:demo", "--state-dir", state.to_str().unwrap(), "--auth-header", "x-plant-token"]);
     wait("the channel was dialed with the refreshed token", || header.lock().unwrap().as_deref() == Some("second"));
     assert!(seen.lock().unwrap().iter().any(|(path, body)| path == "/oauth/token" && body.contains("grant_type=refresh_token")));
+
+    // A hook of the signed-in plant is given the server and a token, to call it as the plant.
+    let dir2 = dir.join("hooks");
+    std::fs::create_dir_all(&dir2).unwrap();
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(example(&dir2, "http://127.0.0.1:9/none")).unwrap()).unwrap();
+    let said = dir2.join("said");
+    config["hooks"]["perform"] = json!(["sh", "-c", format!("echo $FACTORY_SERVER $FACTORY_TOKEN > {}; echo '{{\"verdict\": \"done\"}}'", said.display())]);
+    std::fs::write(dir2.join("factory.json"), config.to_string()).unwrap();
+    let db2 = dir2.join("factory.db");
+    let _serve2 = harness(&["serve", dir2.join("factory.json").to_str().unwrap(), "--db", db2.to_str().unwrap(), "--port", "0"]);
+    let port_file = dir2.join("factory.db.port");
+    wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
+    let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "wheel", "key": "r", "station": "bench"})).unwrap();
+    let _work = harness(&["work", "--url", &url, "--free", "mechanic=1", "--server", &server, "--state-dir", state.to_str().unwrap()]);
+    wait("the hook ran", || said.exists());
+    wait("the hook was given the server and the token", || std::fs::read_to_string(&said).is_ok_and(|said| said.trim() == format!("{server} second")));
     let _ = std::fs::remove_dir_all(&dir);
 }

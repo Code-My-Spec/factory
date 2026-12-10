@@ -5,7 +5,7 @@
 //!                 [--name plant] [--orders <ws url> --topic <topic>] [--open 2]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
-//!   harness work  [--url http://127.0.0.1:7879] [--name loop] --free mechanic=2 ...
+//!   harness work  [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free mechanic=2 ...
 //!
 //! `serve` is the factory: one per project, beside the repository. `work` is a
 //! loop that asks it for work and runs the steps.
@@ -53,7 +53,8 @@ struct Settings {
 }
 
 /// One command a hook: JSON on its standard input, JSON on its standard output.
-/// Each also gets FACTORY_STEP, FACTORY_KIND and FACTORY_KEY in its environment.
+/// Each also gets FACTORY_STEP, FACTORY_KIND and FACTORY_KEY in its environment, and a signed-in
+/// plant's get FACTORY_SERVER and FACTORY_TOKEN, to call the server as the plant.
 #[derive(Deserialize, Default, Clone)]
 struct Commands {
     /// In: step, traveler. Out: verdict, note, evidence. No verdict means not yet.
@@ -75,9 +76,12 @@ fn main() {
         Some("work") => {
             let free = args.iter().enumerate().filter(|(_, a)| *a == "--free").filter_map(|(i, _)| args.get(i + 1)?.split_once('='));
             let free: BTreeMap<String, usize> = free.filter_map(|(name, n)| Some((name.to_string(), n.parse().ok()?))).collect();
+            if !flag("--server", "").is_empty() {
+                let _ = SERVER.set((flag("--server", ""), state_dir.clone()));
+            }
             work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), free)
         }
-        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--open 2] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] --free <worker>=<n> ...".into()),
+        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--open 2] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ...".into()),
     };
     if let Err(why) = done {
         eprintln!("{why}");
@@ -89,10 +93,20 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The server this plant is signed in to, and where its credential is kept: set once, by `--orders` or `--server`.
+static SERVER: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
 // Runs a hook: `input` on its standard input, its standard output read as JSON.
 fn run(command: &[String], input: &Value) -> Result<Value, String> {
     let name = command.first().ok_or("no command is configured")?;
-    let mut child = Command::new(name)
+    let mut child = Command::new(name);
+    // A signed-in plant's hooks may call its server as the plant: FACTORY_SERVER, and FACTORY_TOKEN, fresh each run.
+    if let Some((url, state_dir)) = SERVER.get() {
+        if let (Ok(base), Some(token)) = (sign_in::base(url), sign_in::token(url, state_dir)) {
+            child.env("FACTORY_SERVER", base).env("FACTORY_TOKEN", token);
+        }
+    }
+    let mut child = child
         .args(&command[1..])
         // For a script that would sooner not read JSON.
         .env("FACTORY_STEP", input["step"]["name"].as_str().unwrap_or_default())
@@ -162,6 +176,9 @@ impl Hooks for Parts<'_> {
 fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> Result<(), String> {
     let (db_path, port, name) = (&flag("--db", "factory.db"), flag("--port", "7879"), flag("--name", "plant"));
     let (orders, topic, header) = (flag("--orders", ""), flag("--topic", ""), flag("--auth-header", "authorization"));
+    if !orders.is_empty() {
+        let _ = SERVER.set((orders.clone(), state_dir.to_string()));
+    }
     let open: usize = flag("--open", "2").parse().map_err(|_| "--open is a number of orders")?;
     let timeout: u64 = flag("--timeout", "60").parse().map_err(|_| "--timeout is a number of seconds")?;
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
