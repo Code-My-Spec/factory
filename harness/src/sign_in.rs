@@ -34,7 +34,8 @@ fn path(state_dir: &str, base: &str) -> PathBuf {
 }
 
 fn read(state_dir: &str, base: &str) -> Value {
-    std::fs::read_to_string(path(state_dir, base)).ok().and_then(|body| serde_json::from_str(&body).ok()).unwrap_or(json!({}))
+    // Only an object is a credential: anything else is no credential, not one to write fields into.
+    std::fs::read_to_string(path(state_dir, base)).ok().and_then(|body| serde_json::from_str(&body).ok()).filter(Value::is_object).unwrap_or(json!({}))
 }
 
 // Written whole, for its owner only, and moved into place, so no reader sees half a file.
@@ -53,6 +54,8 @@ fn save(state_dir: &str, base: &str, credential: &Value) -> Result<(), String> {
 }
 
 // A 2xx body, or the server's error code alone: a body may hold a token, so none is carried into a message.
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
+#[expect(clippy::map_err_ignore, reason = "a parse error may quote the body, which may hold a token")]
 fn request(url: &str, form: Option<&[(&str, &str)]>, body: Option<&Value>) -> Result<Value, String> {
     let request = ureq::post(url).timeout(Duration::from_secs(30));
     let sent = match (form, body) {
@@ -76,12 +79,14 @@ fn device_id() -> String {
     if random.is_err() {
         // shortcut: no /dev/urandom (Windows) falls back to the clock and the process id; it only has to differ between machines.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        bytes = (nanos ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+        bytes = (nanos ^ (u128::from(std::process::id()) << 64)).to_le_bytes();
     }
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    // The bytes in order, as hex: 8-4-4-4-12 digits.
+    let n = u128::from_be_bytes(bytes);
+    format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", n >> 96, (n >> 80) & 0xffff, (n >> 64) & 0xffff, (n >> 48) & 0xffff, n & 0xffff_ffff_ffff)
 }
 
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic; `held` is always an object (see `read`), so writing a field cannot panic either")]
 fn credential(tokens: &Value, mut held: Value) -> Value {
     held["access_token"] = tokens["access_token"].clone();
     if tokens["refresh_token"].is_string() {
@@ -92,6 +97,7 @@ fn credential(tokens: &Value, mut held: Value) -> Value {
 }
 
 /// Signs in to the server at `url` and saves the credential.
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 pub fn sign_in(url: &str, state_dir: &str) -> Result<(), String> {
     let base = base(url)?;
     let mut held = read(state_dir, &base);
@@ -138,6 +144,7 @@ pub fn sign_in(url: &str, state_dir: &str) -> Result<(), String> {
 
 /// An access token for the server at `url` with at least half a minute left, or
 /// none when the plant is not signed in. One about to expire is refreshed first.
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 pub fn token(url: &str, state_dir: &str) -> Option<String> {
     let base = base(url).ok()?;
     let held = read(state_dir, &base);

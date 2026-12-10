@@ -5,7 +5,7 @@
 //!                 [--name plant] [--orders <ws url> --topic <topic>] [--open 2]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
-//!   harness work  [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free mechanic=2 ...
+//!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] --free mechanic=2 ...
 //!
 //! `serve` is the factory: one per project, beside the repository. `work` is a
 //! loop that asks it for work and runs the steps.
@@ -39,14 +39,15 @@
 //! `Bearer <token>` in `authorization`, bare in any other header.
 // shortcut: no sign-in, so it listens on this machine only; give it tokens before it listens anywhere else.
 
-use factory::*;
+use factory::{Config, Evidence, Factory, Hooks, State, Step, Traveler, DONE, HOLD};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod sign_in;
@@ -64,8 +65,8 @@ struct Settings {
 }
 
 /// One command a hook: JSON on its standard input, JSON on its standard output.
-/// Each also gets FACTORY_STEP, FACTORY_KIND and FACTORY_KEY in its environment, and a signed-in
-/// plant's get FACTORY_SERVER and FACTORY_TOKEN, to call the server as the plant.
+/// Each also gets `FACTORY_STEP`, `FACTORY_KIND` and `FACTORY_KEY` in its environment, and a signed-in
+/// plant's get `FACTORY_SERVER` and `FACTORY_TOKEN`, to call the server as the plant.
 #[derive(Deserialize, Default, Clone)]
 struct Commands {
     /// In: step, traveler. Out: verdict, note, evidence. No verdict means not yet.
@@ -85,16 +86,15 @@ fn main() {
     let flag = |name: &str, or: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map_or(or, |v| v.as_str()).to_string();
     let home = std::env::var("HOME").or(std::env::var("USERPROFILE")).unwrap_or(".".into());
     let state_dir = flag("--state-dir", &format!("{home}/.factory"));
-    let done = match args.first().map(String::as_str) {
-        Some("serve") if args.len() > 1 => serve(&args[1], &state_dir, &flag),
-        Some("sign-in") if args.len() > 1 => sign_in::sign_in(&args[1], &state_dir),
-        Some("work") => {
+    let done = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("serve"), Some(config)) => serve(config, &state_dir, &flag),
+        (Some("sign-in"), Some(url)) => sign_in::sign_in(url, &state_dir),
+        (Some("work"), _) => {
             let free = args.iter().enumerate().filter(|(_, a)| *a == "--free").filter_map(|(i, _)| args.get(i + 1)?.split_once('='));
             let free: BTreeMap<String, usize> = free.filter_map(|(name, n)| Some((name.to_string(), n.parse().ok()?))).collect();
-            if !flag("--server", "").is_empty() {
-                let _ = SERVER.set((flag("--server", ""), state_dir.clone()));
-            }
-            work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), free)
+            let server = flag("--server", "");
+            let signed_in = if server.is_empty() { Ok(()) } else { signed_in_to(server, &state_dir) };
+            signed_in.and_then(|()| work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), &free))
         }
         _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--open 2] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ...".into()),
     };
@@ -111,9 +111,14 @@ fn now() -> u64 {
 /// The server this plant is signed in to, and where its credential is kept: set once, by `--orders` or `--server`.
 static SERVER: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
 
+fn signed_in_to(url: String, state_dir: &str) -> Result<(), String> {
+    SERVER.set((url, state_dir.to_string())).map_err(|(url, _)| format!("{url}: this plant is already given a server"))
+}
+
 // Runs a hook: `input` on its standard input, its standard output read as JSON.
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn run(command: &[String], input: &Value) -> Result<Value, String> {
-    let name = command.first().ok_or("no command is configured")?;
+    let (name, args) = command.split_first().ok_or("no command is configured")?;
     let mut child = Command::new(name);
     // A signed-in plant's hooks may call its server as the plant: FACTORY_SERVER, and FACTORY_TOKEN, fresh each run.
     if let Some((url, state_dir)) = SERVER.get() {
@@ -122,7 +127,7 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
         }
     }
     let mut child = child
-        .args(&command[1..])
+        .args(args)
         // For a script that would sooner not read JSON.
         .env("FACTORY_STEP", input["step"]["name"].as_str().unwrap_or_default())
         .env("FACTORY_KIND", input["traveler"]["kind"].as_str().unwrap_or_default())
@@ -133,7 +138,10 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("{name}: {e}"))?;
     // A command that reads nothing closes its end early; that is not a failure.
-    let _ = child.stdin.take().map(|mut stdin| stdin.write_all(input.to_string().as_bytes()));
+    if let Some(mut stdin) = child.stdin.take() {
+        #[expect(clippy::let_underscore_must_use, reason = "a command that reads nothing closes its end early; that is not a failure")]
+        let _ = stdin.write_all(input.to_string().as_bytes());
+    }
     let out = child.wait_with_output().map_err(|e| format!("{name}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{name} ended with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
@@ -163,7 +171,7 @@ struct App {
     outbox: Vec<Value>,
     inbox: Vec<(Value, u64)>,
     acks: Vec<String>,
-    read: std::collections::HashSet<String>,
+    read: HashSet<String>,
 }
 
 /// The one hook the factory itself asks: what an assembly is made of.
@@ -198,10 +206,10 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
     let (db_path, port, name) = (&flag("--db", "factory.db"), flag("--port", "7879"), flag("--name", "plant"));
     let (orders, topic, header) = (flag("--orders", ""), flag("--topic", ""), flag("--auth-header", "authorization"));
     if !orders.is_empty() {
-        let _ = SERVER.set((orders.clone(), state_dir.to_string()));
+        signed_in_to(orders.clone(), state_dir)?;
     }
-    let open: usize = flag("--open", "2").parse().map_err(|_| "--open is a number of orders")?;
-    let timeout: u64 = flag("--timeout", "60").parse().map_err(|_| "--timeout is a number of seconds")?;
+    let open: usize = flag("--open", "2").parse().map_err(|e| format!("--open is a number of orders: {e}"))?;
+    let timeout: u64 = flag("--timeout", "60").parse().map_err(|e| format!("--timeout is a number of seconds: {e}"))?;
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
     let settings: Settings = serde_json::from_str(&text).map_err(|e| format!("{config}: {e}"))?;
 
@@ -240,7 +248,7 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
         outbox: vec![],
         inbox: vec![],
         acks: vec![],
-        read: Default::default(),
+        read: HashSet::new(),
     }));
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| format!("port {port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -248,15 +256,15 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
     println!("http://127.0.0.1:{port}");
     if !orders.is_empty() {
         let (up, changes) = mpsc::channel();
-        app.lock().unwrap_or_else(|e| e.into_inner()).up = Some(up);
-        let (app, state_dir) = (app.clone(), state_dir.to_string());
+        app.lock().unwrap_or_else(PoisonError::into_inner).up = Some(up);
+        let (app, state_dir) = (Arc::clone(&app), state_dir.to_string());
         std::thread::spawn(move || {
             let mut wait = 1;
             loop {
                 let started = std::time::Instant::now();
                 // The token is read at every dial, so one refreshed or signed in since is used.
                 let auth = sign_in::token(&orders, &state_dir).map(|token| (header.as_str(), token));
-                let why = channel(&app, &orders, auth, &topic, open, &changes).unwrap_err();
+                let Err(why) = channel(&app, &orders, auth, &topic, open, &changes);
                 eprintln!("orders: {why}");
                 // A channel that held for a while starts its waits over.
                 wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
@@ -265,20 +273,22 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
         });
     }
     for stream in listener.incoming().flatten() {
-        let app = app.clone();
+        let app = Arc::clone(&app);
         std::thread::spawn(move || answer(&app, stream));
     }
     Ok(())
 }
 
 // One life of the channel to the order book. It only ever ends in an error; the caller dials again.
-fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &str, open: usize, changes: &mpsc::Receiver<Value>) -> Result<(), String> {
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key or position give Null when absent, never panic")]
+fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &str, open: usize, changes: &mpsc::Receiver<Value>) -> Result<Infallible, String> {
     use tungstenite::{client::IntoClientRequest, http::header::HeaderName, stream::MaybeTlsStream, Message};
     let mut request = url.into_client_request().map_err(|e| format!("{url}: {e}"))?;
     if let Some((header, token)) = auth {
         let value = if header.eq_ignore_ascii_case("authorization") { format!("Bearer {token}") } else { token };
-        let name: HeaderName = header.parse().map_err(|_| format!("{header} is not a header name"))?;
-        request.headers_mut().insert(name, value.parse().map_err(|_| "the token cannot go in a header")?);
+        let name: HeaderName = header.parse().map_err(|e| format!("{header} is not a header name: {e}"))?;
+        // The error names no part of the value, so the token is not in it.
+        request.headers_mut().insert(name, value.parse().map_err(|e| format!("the token cannot go in a header: {e}"))?);
     }
     // The address is not in the error: tungstenite's own may repeat the request, token and all.
     let (mut socket, _) = tungstenite::connect(request).map_err(|e| match e {
@@ -294,7 +304,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
     }
     .map_err(|e| e.to_string())?;
 
-    let lock = || app.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = || app.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sent = 0;
     // Phoenix's frame: join ref, ref, topic, event, payload.
     let mut push = |socket: &mut tungstenite::WebSocket<_>, topic: &str, event: &str, payload: Value| -> Result<String, String> {
@@ -333,7 +343,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                     "order" => (asked, ask) = (None, true),
                     "cancelled" => lock().told(&json!({}), &json!({ "cancelled": payload["keys"] }))?,
                     "evidence" => lock().heard(payload)?,
-                    "message" => lock().received(payload)?,
+                    "message" => lock().received(payload),
                     "phx_error" | "phx_close" => return Err(format!("the server closed {topic}")),
                     _ => {}
                 }
@@ -380,6 +390,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
 }
 
 fn answer(app: &Mutex<App>, mut stream: TcpStream) {
+    #[expect(clippy::let_underscore_must_use, reason = "without a timeout the answer still comes, a stalled client only holds its thread longer")]
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -403,18 +414,19 @@ fn answer(app: &Mutex<App>, mut stream: TcpStream) {
     // shortcut: a body is at most 16 MiB and whole in memory; evidence bodies belong behind a pointer anyway.
     let mut body = vec![0; length.min(16 << 20)];
     let read = reader.read_exact(&mut body).map_err(|e| e.to_string());
-    let parsed = read.and_then(|_| if body.is_empty() { Ok(json!({})) } else { serde_json::from_slice(&body).map_err(|e| e.to_string()) });
+    let parsed = read.and_then(|()| if body.is_empty() { Ok(json!({})) } else { serde_json::from_slice(&body).map_err(|e| e.to_string()) });
 
     let segments: Vec<&str> = path.split('?').next().unwrap_or("").split('/').filter(|s| !s.is_empty()).collect();
     let (status, out) = match parsed {
         Err(why) => ("400 Bad Request", json!({ "error": format!("the body is not JSON: {why}") })),
-        Ok(body) => match app.lock().unwrap_or_else(|e| e.into_inner()).call(method, &segments, &body) {
+        Ok(body) => match app.lock().unwrap_or_else(PoisonError::into_inner).call(method, &segments, &body) {
             Ok(Some(out)) => ("200 OK", out),
             Ok(None) => ("404 Not Found", json!({ "error": "not found" })),
             Err(why) => ("422 Unprocessable Entity", json!({ "error": why })),
         },
     };
     let out = out.to_string();
+    #[expect(clippy::let_underscore_must_use, reason = "a client that hung up gets no answer")]
     let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
 }
 
@@ -443,18 +455,17 @@ impl App {
                 let mut left: BTreeMap<String, usize> = serde_json::from_value(body["free"].clone()).map_err(|e| format!("free: {e}"))?;
                 let (at, stale) = (now(), now().saturating_sub(self.timeout));
                 let mut given = vec![];
-                for i in 0..self.inbox.len() {
-                    let (message, taken) = &self.inbox[i];
+                for (message, taken) in &mut self.inbox {
                     if *taken > stale {
                         continue;
                     }
                     let to = message["to"].as_str().unwrap_or_default().to_string();
-                    if !left.get(&to).is_some_and(|n| *n > 0) {
+                    if left.get(&to).is_none_or(|n| *n == 0) {
                         continue;
                     }
                     given.push(json!({ "message": message }));
                     *left.entry(to).or_default() -= 1;
-                    self.inbox[i].1 = at;
+                    *taken = at;
                 }
                 json!(given)
             }
@@ -497,9 +508,10 @@ impl App {
             }
             ("POST", ["travelers", key, "release"]) => {
                 // Parked: its step waits on someone outside, and it is not handed out again until they have said.
-                match body["park"] == true {
-                    true => self.factory.park(key, field(body, "run")?)?,
-                    false => self.factory.release(key, field(body, "run")?)?,
+                if body["park"] == true {
+                    self.factory.park(key, field(body, "run")?)?;
+                } else {
+                    self.factory.release(key, field(body, "run")?)?;
                 }
                 json!(self.factory.get(key))
             }
@@ -514,19 +526,18 @@ impl App {
             }
             _ => return Ok(None),
         };
-        self.keep(before)?;
+        self.keep(&before)?;
         Ok(Some(out))
     }
 
     /// A message the server pushed. One pushed again was not acknowledged: it is again, and not handled twice.
-    fn received(&mut self, wire: &Value) -> Result<(), String> {
-        let Some(id) = wire["id"].as_str() else { return Ok(()) };
+    fn received(&mut self, wire: &Value) {
+        let Some(id) = wire["id"].as_str() else { return };
         if self.read.contains(id) {
             self.acks.push(id.to_string());
         } else if !self.inbox.iter().any(|(message, _)| message["id"] == id) {
             self.inbox.push((wire.clone(), 0));
         }
-        Ok(())
     }
 
     /// A traveler, with the step it is to be worked at now, if a run holds it.
@@ -558,6 +569,7 @@ impl App {
     }
 
     /// What the order book said back: an order to take, and orders that are no longer this plant's.
+    #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
     fn told(&mut self, asked: &Value, said: &Value) -> Result<(), String> {
         let before = self.bodies();
         let keys = |list: &Value| list.as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_string)).collect::<Vec<_>>();
@@ -576,7 +588,7 @@ impl App {
             placed.note = said["order"]["note"].as_str().map(str::to_string);
             self.db.execute("INSERT OR IGNORE INTO orders (key) VALUES (?1)", [key]).map_err(|e| e.to_string())?;
         }
-        self.keep(before)
+        self.keep(&before)
     }
 
     /// Word from the book about a traveler: `{"key", "evidence": [...]}`, recorded as from outside. The book may
@@ -592,11 +604,11 @@ impl App {
         }
         let before = self.bodies();
         self.factory.record(&key, None, new)?;
-        self.keep(before)
+        self.keep(&before)
     }
 
     // Stamps what the call recorded, saves every traveler it changed, and tells whoever listens.
-    fn keep(&mut self, before: HashMap<String, String>) -> Result<(), String> {
+    fn keep(&mut self, before: &HashMap<String, String>) -> Result<(), String> {
         let at = now();
         for key in before.keys().filter(|key| self.factory.get(key).is_none()) {
             self.db.execute("DELETE FROM travelers WHERE key = ?1", [key]).map_err(|e| format!("not saved: {e}"))?;
@@ -619,9 +631,13 @@ impl App {
 
     fn say(&self, event: Value) {
         if let Some(up) = &self.up {
-            let _ = up.send(event.clone());
+            if let Err(why) = up.send(event.clone()) {
+                eprintln!("orders: an event was not sent: {why}");
+            }
         }
-        let _ = self.events.send(event);
+        if let Err(why) = self.events.send(event) {
+            eprintln!("events: an event was not sent: {why}");
+        }
     }
 
     // A run is named for the loop that pulled it: one whose loop has gone quiet waits again.
@@ -638,7 +654,9 @@ impl App {
             })
             .collect();
         for (key, run) in lost {
-            let _ = self.factory.release(&key, &run);
+            if let Err(why) = self.factory.release(&key, &run) {
+                eprintln!("{key}: its lost run {run} was not released: {why}");
+            }
         }
     }
 }
@@ -653,7 +671,8 @@ fn post(url: &str, body: Value) -> Result<Value, String> {
     }
 }
 
-fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), String> {
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
+fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), String> {
     let config: Value = ureq::get(&format!("{url}/config")).call().map_err(|e| format!("{url}: {e}"))?.into_json().map_err(|e| e.to_string())?;
     let hooks: Commands = serde_json::from_value(json!({ "perform": config["hooks"]["perform"], "check": config["hooks"]["check"], "parts": [], "message": config["hooks"]["message"] })).map_err(|e| e.to_string())?;
     if hooks.perform.is_empty() {
@@ -663,7 +682,7 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
     let busy = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     loop {
         let left: BTreeMap<&String, usize> = {
-            let busy = busy.lock().unwrap_or_else(|e| e.into_inner());
+            let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
             free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
         };
         // Pulling with nothing free still says the loop is alive.
@@ -678,11 +697,11 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
                     }
                     .unwrap_or_default()
                     .to_string();
-                    *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker.clone()).or_default() += 1;
-                    let (url, hooks, busy) = (url.to_string(), hooks.clone(), busy.clone());
+                    *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker.clone()).or_default() += 1;
+                    let (url, hooks, busy) = (url.to_string(), hooks.clone(), Arc::clone(&busy));
                     std::thread::spawn(move || {
                         travel(&url, &hooks, claim);
-                        *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker).or_default() -= 1;
+                        *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker).or_default() -= 1;
                     });
                 }
             }
@@ -690,16 +709,16 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
         // Messages to the workers this loop works as, each handled with one of that worker's free hands.
         if !hooks.message.is_empty() {
             let left: BTreeMap<&String, usize> = {
-                let busy = busy.lock().unwrap_or_else(|e| e.into_inner());
+                let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
                 free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
             };
             for given in post(&format!("{url}/messages/pull"), json!({ "free": left })).ok().and_then(|g| g.as_array().cloned()).unwrap_or_default() {
                 let worker = given["message"]["to"].as_str().unwrap_or_default().to_string();
-                *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker.clone()).or_default() += 1;
-                let (url, hooks, busy) = (url.to_string(), hooks.clone(), busy.clone());
+                *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker.clone()).or_default() += 1;
+                let (url, hooks, busy) = (url.to_string(), hooks.clone(), Arc::clone(&busy));
                 std::thread::spawn(move || {
-                    read(&url, &hooks, given);
-                    *busy.lock().unwrap_or_else(|e| e.into_inner()).entry(worker).or_default() -= 1;
+                    read(&url, &hooks, &given);
+                    *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker).or_default() -= 1;
                 });
             }
         }
@@ -708,18 +727,26 @@ fn work(url: &str, name: &str, free: BTreeMap<String, usize>) -> Result<(), Stri
 }
 
 // Gives one message to the message hook, sends what it replies and records what it decided, then marks the message read.
-fn read(url: &str, hooks: &Commands, given: Value) {
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
+fn read(url: &str, hooks: &Commands, given: &Value) {
     let message = &given["message"];
-    let said = match run(&hooks.message, &given) {
+    let said = match run(&hooks.message, given) {
         Ok(said) => said,
         // Left unread: it is given again after the timeout.
         Err(why) => return eprintln!("message {}: {why}", message["id"]),
     };
     for mut reply in said["messages"].as_array().cloned().unwrap_or_default() {
+        if reply.is_null() {
+            reply = json!({});
+        }
+        let Some(fields) = reply.as_object_mut() else {
+            eprintln!("message {}: a reply that is not an object was not sent", message["id"]);
+            continue;
+        };
         // A reply answers the message, to its sender, as the one it was for, unless it says otherwise.
         for (field, value) in [("reply_to", &message["id"]), ("to", &message["from"]), ("from", &message["to"])] {
-            if reply[field].is_null() {
-                reply[field] = value.clone();
+            if fields.get(field).is_none_or(Value::is_null) {
+                fields.insert(field.to_string(), value.clone());
             }
         }
         if let Err(why) = post(&format!("{url}/messages"), reply) {
@@ -734,10 +761,13 @@ fn read(url: &str, hooks: &Commands, given: Value) {
             }
         }
     }
-    let _ = post(&format!("{url}/messages/{}/read", message["id"].as_str().unwrap_or_default()), json!({}));
+    if let Err(why) = post(&format!("{url}/messages/{}/read", message["id"].as_str().unwrap_or_default()), json!({})) {
+        eprintln!("message {}: not marked read, so it is given again: {why}", message["id"]);
+    }
 }
 
 // Works one claimed traveler, step by step, until its run ends or a step is not yet done.
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn travel(url: &str, hooks: &Commands, mut claim: Value) {
     let key = claim["traveler"]["key"].as_str().unwrap_or_default().to_string();
     let run = claim["traveler"]["run"].clone();
@@ -755,8 +785,12 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
         let said = run_hook(&hooks.perform, &claim);
         let mut evidence = said["evidence"].as_array().cloned().unwrap_or_default();
         if said["verdict"].is_null() {
-            let _ = post(&format!("{at}/evidence"), json!({ "run": run, "evidence": evidence }));
-            let _ = post(&format!("{at}/release"), json!({ "run": run, "park": true }));
+            if let Err(why) = post(&format!("{at}/evidence"), json!({ "run": run, "evidence": evidence })) {
+                eprintln!("{key}: {why}");
+            }
+            if let Err(why) = post(&format!("{at}/release"), json!({ "run": run, "park": true })) {
+                eprintln!("{key}: not parked: {why}");
+            }
             // Parked first: an answer that comes at once finds the traveler waiting, not mid-step.
             send(&said);
             return;

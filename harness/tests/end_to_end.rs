@@ -11,15 +11,20 @@ struct Stop(Child);
 
 impl Drop for Stop {
     fn drop(&mut self) {
+        // One that has already ended cannot be killed, and is reaped all the same.
+        #[expect(clippy::let_underscore_must_use, reason = "a harness that already ended is what is wanted")]
         let _ = self.0.kill();
+        #[expect(clippy::let_underscore_must_use, reason = "nothing more to do for one that cannot be waited on")]
         let _ = self.0.wait();
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+#[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 fn harness(args: &[&str]) -> Stop {
     Stop(Command::new(env!("CARGO_BIN_EXE_harness")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).spawn().unwrap())
 }
@@ -41,11 +46,13 @@ fn until(url: &str, ready: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
+#[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn at(station: &'static str, state: &'static str) -> impl Fn(&Value) -> bool {
     move |v| v["traveler"]["station"] == station && v["traveler"]["state"] == state
 }
 
 /// A server on this machine that answers every JSON body posted to it with what `answer` gives.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -63,10 +70,11 @@ fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
                 }
             }
             let mut body = vec![0; length];
-            let out = match reader.read_exact(&mut body).ok().and_then(|_| serde_json::from_slice(&body).ok()) {
+            let out = match reader.read_exact(&mut body).ok().and_then(|()| serde_json::from_slice(&body).ok()) {
                 Some(body) => answer(body).to_string(),
                 None => "{}".into(),
             };
+            #[expect(clippy::let_underscore_must_use, reason = "a client that hung up gets no answer")]
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
         }
     });
@@ -75,6 +83,7 @@ fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
 
 /// An order book on a Phoenix channel, for one plant. It gives out a lone wheel, then a bike,
 /// and pushes `cancelled` for the bike once `cancel` is set.
+#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test helper: a failure should fail the test loudly")]
 fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc<Mutex<bool>>) -> String {
     use tungstenite::Message;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -142,6 +151,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
     url
 }
 
+#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test helper: a failure should fail the test loudly")]
 fn example(dir: &std::path::Path, events: &str) -> String {
     let mut config: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/example/factory.json")).unwrap()).unwrap();
     config["events"] = json!([events]);
@@ -160,9 +170,10 @@ fn wait(what: &str, ready: impl Fn() -> bool) {
 }
 
 /// Somewhere for the events to go, and what arrived there.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 fn ears() -> (String, Arc<Mutex<Vec<Value>>>) {
     let heard = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let ears = heard.clone();
+    let ears = Arc::clone(&heard);
     let url = listen(move |event| {
         ears.lock().unwrap().push(event);
         json!({})
@@ -181,7 +192,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
     let told = Arc::new(Mutex::new(Vec::<Value>::new()));
     let cancel = Arc::new(Mutex::new(false));
-    let orders = book(asked.clone(), told.clone(), cancel.clone());
+    let orders = book(Arc::clone(&asked), Arc::clone(&told), Arc::clone(&cancel));
 
     let _serve = harness(&["serve", &example(&dir, &events), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "2"]);
     let port_file = dir.join("factory.db.port");
@@ -221,6 +232,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     wait("the drop was posted", || heard.lock().unwrap().iter().any(|e| e["event"] == "dropped" && e["key"] == "s1" && e["plant"] == "laptop"));
     let signed = get(&format!("{url}/travelers/lone")).unwrap();
     assert_eq!(signed["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "signed_for").count(), 1, "said twice, recorded twice");
+    #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -275,24 +287,28 @@ fn a_bike_is_built_from_its_wheel_by_shell_hooks_and_survives_a_restart() {
     let _serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
     let again = until(&format!("{url}/travelers/j"), |_| true);
     assert_eq!(again["traveler"], j["traveler"]);
+    #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Each request the stand-in server was sent: its path and its body.
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
 /// A stand-in for the server: its OAuth endpoints and its socket, on one address as the real one has them.
 /// Gives what each request's form or JSON held, by path, and the `x-plant-token` a socket was dialed with.
-#[allow(clippy::type_complexity)]
-fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<String>>>) {
+#[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
+fn oauth() -> (String, Seen, Arc<Mutex<Option<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let log = seen.clone();
+    let log = Arc::clone(&seen);
     let header = Arc::new(Mutex::new(None::<String>));
-    let saw = header.clone();
+    let saw = Arc::clone(&header);
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut probe = [0u8; 4];
             if stream.peek(&mut probe).is_ok_and(|_| &probe == b"GET ") {
-                let saw = saw.clone();
+                let saw = Arc::clone(&saw);
                 std::thread::spawn(move || {
                     let socket = tungstenite::accept_hdr(stream, |request: &tungstenite::handshake::server::Request, response| {
                         *saw.lock().unwrap() = request.headers().get("x-plant-token").map(|v| v.to_str().unwrap().to_string());
@@ -332,6 +348,7 @@ fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<Strin
             };
             log.lock().unwrap().push((path, body));
             let out = out.to_string();
+            #[expect(clippy::let_underscore_must_use, reason = "a client that hung up gets no answer")]
             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
         }
     });
@@ -340,6 +357,7 @@ fn oauth() -> (String, Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Option<Strin
 
 #[test]
 fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("harness-sign-in-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("state");
@@ -354,7 +372,6 @@ fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
 
     // The credential is one file, for its owner only.
     let file = std::fs::read_dir(&state).unwrap().next().unwrap().unwrap().path();
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let held: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!((held["access_token"].as_str(), held["client_id"].as_str()), (Some("first"), Some("client-1")));
@@ -386,6 +403,7 @@ fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
     let _work = harness(&["work", "--url", &url, "--free", "mechanic=1", "--server", &server, "--state-dir", state.to_str().unwrap()]);
     wait("the hook ran", || said.exists());
     wait("the hook was given the server and the token", || std::fs::read_to_string(&said).is_ok_and(|said| said.trim() == format!("{server} second")));
+    #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -428,7 +446,7 @@ else:
     assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
 
     let told = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let orders = book(Arc::new(Mutex::new(vec![])), told.clone(), Arc::new(Mutex::new(false)));
+    let orders = book(Arc::new(Mutex::new(vec![])), Arc::clone(&told), Arc::new(Mutex::new(false)));
     let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "0"]);
     let port_file = dir.join("factory.db.port");
     wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
@@ -444,5 +462,6 @@ else:
     // The plant keeps none of it: each message was handled once, and the server told it was read.
     wait("both read", || told.lock().unwrap().iter().filter(|said| !said["read"].is_null()).map(|said| said["read"].to_string()).collect::<std::collections::BTreeSet<_>>().len() == 2);
     assert_eq!(get(&format!("{url}/messages")).unwrap(), json!([]));
+    #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
     let _ = std::fs::remove_dir_all(&dir);
 }
