@@ -72,7 +72,8 @@ struct Commands {
     check: Vec<String>,
     /// In: traveler. Out: a list of kind and key.
     parts: Vec<String>,
-    /// In: message, thread (every message kept of its thread). Out: messages (replies), evidence (each with the `key` of a traveler).
+    /// In: message, thread (every message kept of its thread), and traveler and waiting_at (the step it waits at)
+    /// where the message is about a traveler. Out: messages (replies), evidence (each with the `key` of a traveler).
     /// Run for a message to one of the workers a loop works as; the message is read once it has run.
     #[serde(default)]
     message: Vec<String>,
@@ -455,7 +456,13 @@ impl App {
                         Some(thread) => self.messages(&format!("thread = '{}'", thread.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()))?,
                         None => vec![],
                     };
-                    given.push(json!({ "message": message, "thread": thread }));
+                    // The traveler it concerns, and the step that traveler waits at, where there are such.
+                    let traveler = message["about"].as_str().and_then(|key| self.factory.get(key));
+                    let waiting_at = traveler.and_then(|t| match self.factory.at(t) {
+                        factory::At::Step(name) => Some(name),
+                        _ => None,
+                    });
+                    given.push(json!({ "message": message, "thread": thread, "traveler": traveler, "waiting_at": waiting_at }));
                 }
                 json!(given)
             }
@@ -547,15 +554,16 @@ impl App {
         for ours in ["n", "about", "out", "state"] {
             body.as_object_mut().map(|m| m.remove(ours));
         }
-        // What it concerns here is what the message it answers, or its thread, concerned.
-        let about: Option<String> = self
+        // What it concerns here is what it says it does, else what the message it answers, or its thread, concerned.
+        let said = wire["about"].as_str().map(str::to_string);
+        let about: Option<String> = said.or_else(|| self
             .db
             .query_row(
                 "SELECT about FROM messages WHERE about IS NOT NULL AND (id = ?1 OR thread = ?2) ORDER BY n DESC LIMIT 1",
                 rusqlite::params![wire["reply_to"].as_str(), wire["thread"].as_str()],
                 |row| row.get(0),
             )
-            .ok();
+            .ok());
         let new = self
             .db
             .execute("INSERT OR IGNORE INTO messages (id, thread, about, out, state, body) VALUES (?1, ?2, ?3, 0, 'new', ?4)", rusqlite::params![id, wire["thread"].as_str(), about, body.to_string()])

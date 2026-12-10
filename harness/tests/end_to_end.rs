@@ -404,7 +404,8 @@ if m["to"] == "foreman":
     print(json.dumps({"messages": [{"text": "the long one"}]}))
 else:
     asked = [t["text"] for t in given["thread"] if t["out"]]
-    print(json.dumps({"evidence": [{"key": m["about"], "name": "cut", "verdict": "done", "note": m["text"] + " / " + asked[0]}]}))
+    assert given["traveler"]["key"] == m["about"]
+    print(json.dumps({"evidence": [{"key": m["about"], "name": given["waiting_at"], "verdict": "done", "note": m["text"] + " / " + asked[0]}]}))
 "#,
     )
     .unwrap();
