@@ -22,6 +22,8 @@
 //! traveler. The server pushes `order` when there is something to take and
 //! `cancelled` with `keys`, and `evidence` with a `key` and what someone outside said of that traveler.
 //!
+//! Each `take` says what the plant `makes`: the kinds its routings name.
+//!
 //! Messages are the plant's own: `POST /messages` sends one (`to`, `text`; `about` names the traveler it
 //! concerns, kept here and not sent), and a hook's answer may carry `messages`. With a server they go up
 //! as `send` and come down as `message`, each acknowledged with `read` once its worker has had it; with
@@ -587,7 +589,9 @@ impl App {
             })
         };
         let (done, holding): (Vec<String>, Vec<String>) = keys.into_iter().partition(finished);
-        Ok(json!({ "plant": self.name, "want": holding.len() < open, "holding": holding, "done": done }))
+        // What this plant's line makes, so the book gives it nothing else.
+        let makes: std::collections::BTreeSet<&str> = self.factory.config.routings.iter().map(|r| r.kind.as_str()).collect();
+        Ok(json!({ "plant": self.name, "want": holding.len() < open, "holding": holding, "done": done, "makes": makes }))
     }
 
     /// What the order book said back: an order to take, and orders that are no longer this plant's.

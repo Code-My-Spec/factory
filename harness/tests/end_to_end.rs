@@ -182,7 +182,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     until(&format!("{url}/travelers/lone"), at("packed", "waiting"));
     until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
     // With two orders open it asks for no more, and says what it holds.
-    wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["want"] == false && a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop"));
+    wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["want"] == false && a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop" && a["makes"] == json!(["bike", "wheel"])));
     assert_eq!(asked.lock().unwrap().iter().filter(|a| a["holding"] == json!([])).count(), 1, "it asked twice before it was answered");
 
     // The lone wheel is boxed: the book is told it is done, and then the plant wants another.
