@@ -12,3 +12,34 @@ serde = { version = "1", features = ["derive"], optional = true }
 
 [workspace]
 members = [".", "harness"]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+map_err_ignore = "warn"
+let_underscore_must_use = "deny"
+indexing_slicing = "warn"
+string_slice = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+mutex_atomic = "warn"
+mem_forget = "deny"
+redundant_clone = "warn"
+needless_pass_by_ref_mut = "warn"
+# 15 findings, all in the CLI's HTML building; write! instead would add an ignored Result to each.
+format_push_string = "allow"

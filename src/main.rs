@@ -1,12 +1,13 @@
-//! A page to walk each journey by hand: http://127.0.0.1:7878
+//! A page to walk each journey by hand: <http://127.0.0.1:7878>
 // shortcut: every action is a GET and the whole state is one in-memory Factory; fine for one person on localhost, not for anything shared.
 
 use factory::journeys::{broken, journeys, Journey, Outside};
-use factory::*;
+use factory::{At, Buffer, Demand, Evidence, Factory, Operation, State, Station, Traveler, DONE, HOLD};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+#[expect(clippy::expect_used, clippy::indexing_slicing, reason = "a busy port ends the page; journeys() is never empty and n is clamped to it")]
 fn main() {
     let listener = TcpListener::bind("127.0.0.1:7878").expect("port 7878 is in use");
     println!("http://127.0.0.1:7878");
@@ -15,6 +16,7 @@ fn main() {
 
     for stream in listener.incoming().flatten() {
         // A browser's idle spare connection must not block the one thread.
+        #[expect(clippy::let_underscore_must_use, reason = "without a timeout the page still works, it only waits longer")]
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
         let first = lines.next().unwrap_or_default();
@@ -42,9 +44,10 @@ fn main() {
                     .filter_map(|(k, v)| Some((k.strip_prefix("free.")?, v.parse().ok()?)))
                     .collect();
                 let got = f.pull(get("loop"), &free, &Outside);
-                Ok(match got.is_empty() {
-                    true => "Pulled. Nothing claimed.".into(),
-                    false => format!("Claimed {}.", got.iter().map(|(k, r)| format!("{k} as {r}")).collect::<Vec<_>>().join(", ")),
+                Ok(if got.is_empty() {
+                    "Pulled. Nothing claimed.".into()
+                } else {
+                    format!("Claimed {}.", got.iter().map(|(k, r)| format!("{k} as {r}")).collect::<Vec<_>>().join(", "))
                 })
             }
             "/record" => {
@@ -54,10 +57,10 @@ fn main() {
                     "" => Err("evidence needs a name".into()),
                     name => f
                         .record(get("key"), run, vec![Evidence::new(name, verdict).note(get("note"))])
-                        .map(|_| format!("Recorded {name}: {verdict} on {}.", get("key"))),
+                        .map(|()| format!("Recorded {name}: {verdict} on {}.", get("key"))),
                 }
             }
-            "/release" => f.release(get("key"), get("run")).map(|_| format!("{} released.", get("key"))),
+            "/release" => f.release(get("key"), get("run")).map(|()| format!("{} released.", get("key"))),
             "/place" => f.place(get("kind"), get("key"), get("station")).map(|t| {
                 // After is written key:evidence, comma separated.
                 let after = get("after").split(',').filter_map(|pair| pair.trim().split_once(':'));
@@ -68,7 +71,7 @@ fn main() {
                 f.reorder(get("station"), &[get("key")]);
                 Ok(format!("{} moved to the top of {}.", get("key"), get("station")))
             }
-            "/pullin" => f.pull_in(get("key"), get("on") == "1").map(|_| match get("on") {
+            "/pullin" => f.pull_in(get("key"), get("on") == "1").map(|()| match get("on") {
                 "1" => format!("{} pulled in.", get("key")),
                 _ => format!("{} set aside.", get("key")),
             }),
@@ -83,6 +86,7 @@ fn main() {
 }
 
 fn send(mut stream: &TcpStream, status: &str, headers: &str, body: &str) {
+    #[expect(clippy::let_underscore_must_use, reason = "a browser that hung up gets no answer")]
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -94,6 +98,7 @@ fn params(query: &str) -> Vec<(String, String)> {
     query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (decode(k), decode(v))).collect()
 }
 
+#[expect(clippy::indexing_slicing, reason = "i < bytes.len() is the loop condition")]
 fn decode(s: &str) -> String {
     let (bytes, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     while i < bytes.len() {
@@ -116,6 +121,7 @@ fn esc(s: &str) -> String {
 }
 
 fn form(action: &str, hidden: &[(&str, &str)], inner: &str) -> String {
+    #[expect(clippy::format_collect, reason = "short HTML; write! would add an ignored Result")]
     let fields: String =
         hidden.iter().map(|(k, v)| format!("<input type=\"hidden\" name=\"{k}\" value=\"{}\">", esc(v))).collect();
     format!("<form action=\"{action}\">{fields}{inner}</form>")
@@ -143,6 +149,7 @@ button { font: inherit; cursor: pointer; }
 ol { margin: .3rem 0; padding-left: 1.3rem; }
 </style></head><body>"#;
 
+#[expect(clippy::indexing_slicing, reason = "n is clamped to the journeys, and every journey's factory has a line with a station")]
 fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
     let j = &all[n];
     let mut h = String::from(HEAD);
@@ -282,6 +289,7 @@ fn card(f: &Factory, s: &Station, t: &Traveler) -> String {
     if let Some(step) = f.step(&t.key) {
         // The step's verdicts: done, and each it sends back on.
         let verdicts = [DONE.to_string()].into_iter().chain(step.on.keys().cloned());
+        #[expect(clippy::format_collect, reason = "short HTML; write! would add an ignored Result")]
         let buttons: String =
             verdicts.map(|v| format!("<button name=\"verdict\" value=\"{}\">{}: {}</button>", esc(&v), esc(&step.name), esc(&v))).collect();
         h += &form("/record", &[key, ("run", run), ("name", &step.name)], &buttons);

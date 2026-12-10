@@ -1,7 +1,7 @@
 //! The nine journeys that spec the factory, each with the factory it starts
 //! from. The tests walk them; the page lets a person walk them by hand.
 
-use crate::*;
+use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Line, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
 
 pub struct Journey {
     pub title: &'static str,
@@ -13,6 +13,8 @@ pub struct Journey {
 const JIRA: &str = "A ticket board: backlog, todo (2), doing, review (1), done. Hold is worked by the lead.";
 const SHOP: &str = "A bicycle workshop, three lines. Office: orders, sorting, drawing. Workshop: bench (cut, measure, inspect; leaves measurements). Dispatch: packed, shipped. Wheels, repairs and bikes each have a routing.";
 
+#[expect(clippy::too_many_lines, reason = "one literal per journey")]
+#[expect(clippy::unwrap_used, reason = "fixtures: a broken fixture should fail loudly")]
 pub fn journeys() -> Vec<Journey> {
     vec![
         Journey {
@@ -146,6 +148,7 @@ impl Hooks for Outside {
 }
 
 /// A factory with `keys` placed at the first station of its first line.
+#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "fixtures: a broken fixture should fail loudly")]
 fn with(config: Config, kind: &str, keys: &[&str]) -> Factory {
     let first = config.lines[0].stations[0].name.clone();
     let mut f = Factory::new(config).unwrap();
@@ -189,6 +192,7 @@ pub fn jira(manual: bool) -> Config {
 }
 
 /// The ticket board with a route to a station it does not have.
+#[expect(clippy::indexing_slicing, reason = "fixtures: a broken fixture should fail loudly")]
 pub fn broken() -> Config {
     let mut config = jira(false);
     config.routings[0].operations[3].on = map(&[("rejected", "nowhere")]);
@@ -255,6 +259,7 @@ pub fn shop() -> Config {
 }
 
 /// The shop after its repair routing is changed: repairs skip sorting.
+#[expect(clippy::indexing_slicing, reason = "fixtures: a broken fixture should fail loudly")]
 pub fn shop_v2() -> Config {
     let mut config = shop();
     let mut repair = config.routings[1].clone();

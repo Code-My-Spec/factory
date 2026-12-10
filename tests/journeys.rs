@@ -1,3 +1,5 @@
+#![expect(clippy::assert_is_empty, reason = "assert_eq! against a typed empty array reads worse")]
+
 use factory::journeys::*;
 use factory::*;
 
@@ -33,7 +35,7 @@ fn say(f: &mut Factory, key: &str, run: &str, name: &str, verdict: &str) {
 }
 
 fn step(f: &Factory, key: &str) -> String {
-    f.step(key).map(|s| s.name).unwrap_or_default()
+    f.step(key).map_or_else(String::new, |s| s.name)
 }
 
 #[test]
@@ -129,6 +131,7 @@ fn journey_4_two_kinds_two_routings() {
     assert_ne!(run("i1"), run("s1"));
 
     for (key, run) in &got {
+        #[expect(clippy::let_underscore_must_use, reason = "only clears the claims; the test does not judge release here")]
         let _ = f.release(key, run);
     }
     while !work(&mut f, "loop", &[("planner", 2), ("mechanic", 1)], &mut Outside).is_empty() {}

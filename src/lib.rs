@@ -177,7 +177,7 @@ impl Config {
             if s.name == HOLD {
                 return Err("station hold: every factory has its own hold".into());
             }
-            if stations[..i].iter().any(|o| o.name == s.name) {
+            if stations.iter().take(i).any(|o| o.name == s.name) {
                 return Err(format!("station {}: named twice", s.name));
             }
             if let Some(w) = s.worker.as_ref().filter(|w| !worker(w)) {
@@ -190,7 +190,7 @@ impl Config {
                 return Err(format!("{at}: has no steps"));
             }
             for (i, step) in w.steps.iter().enumerate() {
-                if step.name == ARRIVED || w.steps[..i].iter().any(|s| s.name == step.name) {
+                if step.name == ARRIVED || w.steps.iter().take(i).any(|s| s.name == step.name) {
                     return Err(format!("{at}: the step name {} is taken", step.name));
                 }
                 if let Some((verdict, to)) = step.on.iter().find(|(_, to)| !w.steps.iter().any(|s| &&s.name == to)) {
@@ -200,14 +200,14 @@ impl Config {
         }
         for (i, r) in self.routings.iter().enumerate() {
             let at = format!("routing {} v{}", r.kind, r.version);
-            if self.routings[..i].iter().any(|o| o.kind == r.kind && o.version == r.version) {
+            if self.routings.iter().take(i).any(|o| o.kind == r.kind && o.version == r.version) {
                 return Err(format!("{at}: defined twice"));
             }
             for (j, op) in r.operations.iter().enumerate() {
                 let Some(station) = self.station(&op.at) else {
                     return Err(format!("{at}: an operation is at {}, which is not a station", op.at));
                 };
-                if r.operations[..j].iter().any(|o| o.at == op.at) {
+                if r.operations.iter().take(j).any(|o| o.at == op.at) {
                     return Err(format!("{at}: visits {} twice", op.at));
                 }
                 match &op.run {
@@ -289,11 +289,13 @@ impl Evidence {
         Evidence { name: name.into(), verdict: verdict.into(), ..Default::default() }
     }
 
+    #[must_use]
     pub fn note(mut self, note: &str) -> Evidence {
         self.note = note.into();
         self
     }
 
+    #[must_use]
     pub fn pointer(mut self, pointer: &str) -> Evidence {
         self.pointer = pointer.into();
         self
@@ -338,7 +340,7 @@ impl Traveler {
     /// What was recorded since it last came to rest at a station.
     pub fn visit(&self) -> &[Evidence] {
         let from = self.evidence.iter().rposition(|e| e.name == ARRIVED).map_or(0, |i| i + 1);
-        &self.evidence[from..]
+        self.evidence.get(from..).unwrap_or_default()
     }
 }
 
@@ -404,6 +406,7 @@ impl Factory {
     /// Puts the traveler `key` at `station`, at rest there. One the factory
     /// does not have is issued from the newest routing of `kind`, at the back
     /// of the order. The only call that names a station.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn place(&mut self, kind: &str, key: &str, station: &str) -> Result<&mut Traveler, String> {
         if station != HOLD && self.config.station(station).is_none() {
             return Err(format!("{station} is not a station of the factory"));
@@ -440,6 +443,7 @@ impl Factory {
     /// with room takes the lowest-position finished travelers whose routing
     /// names it next. Then each free worker claims the lowest-position waiting
     /// travelers at its stations. Gives each claimed key with its run.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn pull(&mut self, by: &str, free: &[(&str, usize)], hooks: &dyn Hooks) -> Vec<(String, String)> {
         let parts = self.parts(hooks);
         let stations: Vec<String> = self.config.stations().iter().map(|s| s.name.clone()).collect();
@@ -492,6 +496,7 @@ impl Factory {
     /// does not hold the traveler is refused. When the evidence ends the
     /// workflow the traveler is finished where it is, or sent where its
     /// routing says.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn record(&mut self, key: &str, run: Option<&str>, evidence: Vec<Evidence>) -> Result<(), String> {
         let i = match run {
             Some(run) => self.held(key, run)?,
@@ -504,7 +509,7 @@ impl Factory {
         // News for a traveler that waited on some: its step is asked again.
         t.parked = false;
         for mut e in evidence {
-            e.station = t.station.clone();
+            e.station.clone_from(&t.station);
             e.run = run.map(str::to_string);
             t.evidence.push(e);
         }
@@ -514,6 +519,7 @@ impl Factory {
 
     /// The run `run` went away: `key` waits at its station again. Its evidence
     /// stays, so the next run takes up at the step it had reached.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn release(&mut self, key: &str, run: &str) -> Result<(), String> {
         let i = self.held(key, run)?;
         let t = &mut self.travelers[i];
@@ -536,6 +542,7 @@ impl Factory {
     /// The travelers at `station` named in `keys` come first, in that order;
     /// the rest keep theirs. The station's own positions are dealt out again,
     /// so nothing passes a traveler at another station.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn reorder(&mut self, station: &str, keys: &[&str]) {
         let mut here: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.travelers[i].station == station).collect();
         here.sort_by_key(|&i| self.travelers[i].position);
@@ -569,16 +576,17 @@ impl Factory {
         for step in steps {
             let sent_back = visit.iter().rposition(|e| steps.iter().any(|s| s.name == e.name && s.on.get(&e.verdict) == Some(&step.name)));
             let mine = visit.iter().rposition(|e| e.name == step.name).filter(|&i| Some(i) > before && Some(i) > sent_back);
-            match mine.map(|i| visit[i].verdict.as_str()) {
+            match mine.and_then(|i| visit.get(i)).map(|e| e.verdict.as_str()) {
                 Some(DONE) => before = mine,
                 // A verdict no step routes ends the workflow, for the routing to send on.
                 Some(verdict) if !step.on.contains_key(verdict) => return At::Ended(verdict.into()),
                 _ => return At::Step(step.name.clone()),
             }
         }
-        match self.missing(t).is_empty() {
-            true => At::Ended(DONE.into()),
-            false => At::Ended(INSUFFICIENT.into()),
+        if self.missing(t).is_empty() {
+            At::Ended(DONE.into())
+        } else {
+            At::Ended(INSUFFICIENT.into())
         }
     }
 
@@ -626,6 +634,7 @@ impl Factory {
 
     // Asks what each assembly is made of, issues a traveler for a part the factory has none for,
     // and sends one that is no longer a part to hold, for whoever handles exceptions.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn parts(&mut self, hooks: &dyn Hooks) -> BTreeMap<String, Vec<String>> {
         let mut parts = BTreeMap::new();
         let mut i = 0;
@@ -640,6 +649,7 @@ impl Factory {
             for (kind, key) in named {
                 let first = self.config.latest(&kind).and_then(|r| r.operations.first()).map(|o| o.at.clone());
                 if let (None, Some(station)) = (self.get(&key), first) {
+                    #[expect(clippy::let_underscore_must_use, reason = "a part place refuses (an empty key) is not issued; the assembly waits on it")]
                     let _ = self.place(&kind, &key, &station);
                 }
                 if let Some(part) = self.get_mut(&key) {
@@ -671,6 +681,7 @@ impl Factory {
     }
 
     // Whether traveler `i` is `station`'s to take: finished, with `station` the next operation of its routing.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn feeds(&self, i: usize, station: &str, parts: &BTreeMap<String, Vec<String>>) -> bool {
         let t = &self.travelers[i];
         let ops = self.operations(t);
@@ -680,6 +691,7 @@ impl Factory {
             && (t.pulled_in || !self.config.station(station).is_some_and(|s| s.manual))
     }
 
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn claimable(&self, i: usize, worker: &str, parts: &BTreeMap<String, Vec<String>>) -> bool {
         let t = &self.travelers[i];
         if t.state != State::Waiting || t.parked || self.steps(t).is_none() {
@@ -704,6 +716,7 @@ impl Factory {
     }
 
     // How traveler `i` rests at `station`: waiting where something is still to happen, finished where nothing is.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn rest(&self, i: usize, station: &str) -> State {
         let t = &self.travelers[i];
         match self.operations(t).iter().find(|o| o.at == station) {
@@ -714,6 +727,7 @@ impl Factory {
     }
 
     // Every move is on the traveler: where it came to rest, why, and what whoever sent it said.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn move_to(&mut self, i: usize, station: &str, why: &str, note: &str) {
         let state = self.rest(i, station);
         let t = &mut self.travelers[i];
@@ -730,6 +744,7 @@ impl Factory {
     }
 
     // New evidence is on traveler `i`: see what it changes.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn settle(&mut self, i: usize) {
         let t = &self.travelers[i];
         if t.state == State::Working {
@@ -763,11 +778,12 @@ impl Factory {
     }
 
     // The workflow traveler `i` was in is over, with `outcome`.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn end(&mut self, i: usize, outcome: &str) {
         let t = &self.travelers[i];
         let note = match outcome {
             INSUFFICIENT => format!("missing evidence: {}", self.missing(t).join(", ")),
-            _ => t.evidence.last().map(|e| e.note.clone()).unwrap_or_default(),
+            _ => t.evidence.last().map_or_else(String::new, |e| e.note.clone()),
         };
         let to = match (t.station.as_str(), outcome) {
             // Put right at hold, it goes back where it came from.
@@ -798,7 +814,9 @@ pub fn work(factory: &mut Factory, by: &str, free: &[(&str, usize)], hooks: &mut
             let Some(traveler) = factory.get(key).cloned() else { break };
             let mut left = hooks.perform(&step, &traveler);
             if !left.iter().any(|e| e.name == step.name) {
+                #[expect(clippy::let_underscore_must_use, reason = "best effort: the run parks the traveler whether or not this was accepted")]
                 let _ = factory.record(key, Some(run), left);
+                #[expect(clippy::let_underscore_must_use, reason = "the run was just claimed, so it still holds the traveler")]
                 let _ = factory.park(key, run);
                 break;
             }
