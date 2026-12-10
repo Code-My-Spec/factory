@@ -22,6 +22,7 @@
 //! traveler. The server pushes `order` when there is something to take and
 //! `cancelled` with `keys`, and `evidence` with a `key` and what someone outside said of that traveler.
 //!
+//! An order is a `kind`, a `key` and, where whoever ordered it said something, a `note`, kept on the traveler.
 //! Each `take` says what the plant `makes`: the kinds its routings name.
 //!
 //! Messages are the plant's own: `POST /messages` sends one (`to`, `text`; `about` names the traveler it
@@ -478,6 +479,9 @@ impl App {
             ("POST", ["travelers"]) => {
                 let key = field(body, "key")?;
                 let traveler = self.factory.place(field(body, "kind")?, key, field(body, "station")?)?;
+                if let Some(note) = body["note"].as_str() {
+                    traveler.note = Some(note.to_string());
+                }
                 if !body["after"].is_null() {
                     traveler.after = serde_json::from_value(body["after"].clone()).map_err(|e| format!("after: {e}"))?;
                 }
@@ -617,7 +621,8 @@ impl App {
         }
         if let (Some(kind), Some(key)) = (said["order"]["kind"].as_str(), said["order"]["key"].as_str()) {
             let first = self.factory.config.latest(kind).and_then(|r| r.operations.first()).map(|op| op.at.clone());
-            self.factory.place(kind, key, &first.ok_or(format!("the order {key} is a {kind}, which this plant has no routing for"))?)?;
+            let placed = self.factory.place(kind, key, &first.ok_or(format!("the order {key} is a {kind}, which this plant has no routing for"))?)?;
+            placed.note = said["order"]["note"].as_str().map(str::to_string);
             self.db.execute("INSERT OR IGNORE INTO orders (key) VALUES (?1)", [key]).map_err(|e| e.to_string())?;
         }
         self.keep(before)

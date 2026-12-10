@@ -109,7 +109,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
                         std::thread::sleep(Duration::from_millis(300));
                     }
                     let order = match (frame[4]["want"] == true, given) {
-                        (true, 0) => json!({"kind": "wheel", "key": "lone"}),
+                        (true, 0) => json!({"kind": "wheel", "key": "lone", "note": "for the red tourer"}),
                         (true, 1) => json!({"kind": "bike", "key": "j"}),
                         _ => Value::Null,
                     };
@@ -192,6 +192,8 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
 
     // Every change was said on the channel too, and the plant asked only when it had news.
     assert!(told.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "lone" && e["plant"] == "laptop"));
+    // What whoever ordered it said is kept on the traveler.
+    assert_eq!(get(&format!("{url}/travelers/lone")).unwrap()["traveler"]["note"], "for the red tourer");
     let asks = asked.lock().unwrap().len();
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(asked.lock().unwrap().len(), asks, "it asked again with nothing new to say");

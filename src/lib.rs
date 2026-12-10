@@ -321,6 +321,9 @@ pub struct Traveler {
     /// The assembly whose parts last listed it.
     #[cfg_attr(feature = "json", serde(default))]
     pub part_of: Option<String>,
+    /// What whoever ordered it said of it, in their own words. The factory keeps it and never reads it.
+    #[cfg_attr(feature = "json", serde(default))]
+    pub note: Option<String>,
     /// Evidence on other travelers that must exist before this one moves on:
     /// each a traveler's key and the evidence's name.
     pub after: Vec<(String, String)>,
@@ -422,6 +425,7 @@ impl Factory {
                     pulled_in: false,
                     part_of: None,
                     parked: false,
+                    note: None,
                     after: vec![],
                     evidence: vec![],
                 });
