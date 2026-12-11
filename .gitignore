@@ -1,3 +1,5 @@
 target/
 *.db
 *.db.port
+/posts
+/blog.db*

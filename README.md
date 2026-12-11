@@ -1,0 +1,90 @@
+# Factory
+
+**Build a factory for any knowledge work.**
+
+Set up the stations. Give each step to an AI agent, a script or a person. Nothing moves on until its step is done and its checks pass.
+
+Write blog posts, build software, answer support tickets, close the books. If you can write down the steps, you can put them on a line.
+
+```mermaid
+flowchart LR
+  ideas --> draft
+  subgraph write
+    draft["draft (agent)"] --> lint["lint (script)"]
+    lint -- failed --> draft
+  end
+  lint -- done --> approve["approve (person)"]
+  approve -- rejected --> draft
+  approve -- done --> ready
+```
+
+> **This is early.** The engine and runner work, and there is no release yet, so you build it from source. It has only been run on a Mac. Linux should work but is untested, and the examples need `sh`.
+
+## Run a blog factory
+
+You need [Rust](https://rustup.rs) and [Claude Code](https://claude.com/claude-code), signed in. To use another agent, change one line in [`examples/blog/step.sh`](examples/blog/step.sh).
+
+```sh
+git clone https://github.com/Code-My-Spec/factory
+cd factory
+cargo build --release --workspace
+```
+
+Start the factory:
+
+```sh
+target/release/harness serve examples/blog/factory.json --db blog.db --port 7879
+```
+
+In a second terminal, start the workers:
+
+```sh
+target/release/harness work --url http://127.0.0.1:7879 --free writer=1 --free editor=1
+```
+
+In a third, order a post:
+
+```sh
+curl -X POST localhost:7879/travelers \
+  -d '{"kind": "post", "key": "why-factories-work", "station": "ideas"}'
+```
+
+Claude writes the post to `posts/why-factories-work.md`, and a script checks its length. Then it stops and waits for you. Read it, and approve it:
+
+```sh
+curl -X POST localhost:7879/travelers/why-factories-work/evidence \
+  -d '{"evidence": [{"name": "approve", "verdict": "done"}]}'
+```
+
+Send `"rejected"` instead of `"done"` and it goes back to be written again.
+
+## How it works
+
+| Word | What it means |
+|---|---|
+| **Station** | A place where work stops to be worked on or to wait. Stations sit on **lines**. |
+| **Worker** | Who does the work at a station, and how many pieces they can take at once. |
+| **Workflow** | The steps done at a station, in order. A failed step can send the work back to an earlier one. |
+| **Routing** | The stations one kind of work visits. Different kinds can share a line and take different routes. |
+| **Traveler** | The ticket that follows each piece of work, with a record of everything that happened to it. |
+| **Hold** | Where work goes when something happens that no route covers, so a person can look. |
+
+All of that is one JSON file. The steps themselves are any command you like: it gets its step and its work in the environment, and prints a verdict. That means you can use any agent, plugin or script you already have.
+
+The engine in `src` is pure Rust, with no storage, files or clock. The `harness` adds those: it keeps the travelers in SQLite, answers HTTP and runs your commands.
+
+## Contribute
+
+The most useful things right now:
+
+- **Build a factory** and add it to `examples`. Pick work you know well.
+- **Run it on Linux or Windows** and tell us what broke.
+- **Use it with another agent** and show us the step.
+
+Run the tests with `cargo test --workspace`. If you're planning something big, open an issue first.
+
+## Who makes this
+
+The factory comes from [CodeMySpec](https://codemyspec.com), which is like owning your own software company.
+
+[Apache-2.0](LICENSE)

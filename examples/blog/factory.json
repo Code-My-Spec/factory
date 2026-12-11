@@ -1,0 +1,30 @@
+{
+  "lines": [
+    {"name": "blog", "stations": [
+      {"name": "ideas"},
+      {"name": "write", "worker": "writer"},
+      {"name": "approve", "worker": "editor"},
+      {"name": "ready"}
+    ]}
+  ],
+  "workers": [{"name": "writer"}, {"name": "editor"}],
+  "workflows": [
+    {"name": "write", "steps": [
+      {"name": "draft", "actor": "agent"},
+      {"name": "lint", "actor": "script", "on": {"failed": "draft"}}
+    ]},
+    {"name": "approve", "steps": [{"name": "approve", "actor": "person"}]},
+    {"name": "fix", "steps": [{"name": "fix", "actor": "person"}]}
+  ],
+  "routings": [
+    {"kind": "post", "version": 1, "operations": [
+      {"at": "ideas"},
+      {"at": "write", "run": "write"},
+      {"at": "approve", "run": "approve", "on": {"rejected": "write"}},
+      {"at": "ready"}
+    ]}
+  ],
+  "hold": {"worker": "editor", "run": "fix"},
+  "hooks": {"perform": ["sh", "examples/blog/step.sh"], "check": [], "parts": []},
+  "events": []
+}
