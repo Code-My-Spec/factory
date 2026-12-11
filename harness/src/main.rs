@@ -497,6 +497,9 @@ impl App {
                 let free: Vec<(&str, usize)> = free.iter().map(|(name, n)| (name.as_str(), *n)).collect();
                 self.seen.insert(by.to_string(), now());
                 self.release_lost();
+                if let Some(working) = body["working"].as_array() {
+                    self.release_dead(by, working);
+                }
                 let claimed = self.factory.pull(by, &free, &Parts(&self.hooks.parts));
                 let claimed: Vec<Value> = claimed.iter().filter_map(|(key, _)| Some(self.view(self.factory.get(key)?))).collect();
                 json!(claimed)
@@ -640,6 +643,23 @@ impl App {
         }
     }
 
+    // A loop says which runs it is working: one of its own it does not name died with an earlier process of
+    // that name. Seen live: a restarted loop kept its name alive, so the dead claim never timed out.
+    fn release_dead(&mut self, by: &str, working: &[Value]) {
+        let dead: Vec<(String, String)> = self
+            .factory
+            .travelers
+            .iter()
+            .filter_map(|t| Some((t.key.clone(), t.run.clone().filter(|_| t.state == State::Working)?)))
+            .filter(|(_, run)| run.rsplit_once('#').is_some_and(|(of, _)| of == by) && !working.iter().any(|w| w == run.as_str()))
+            .collect();
+        for (key, run) in dead {
+            if let Err(why) = self.factory.release(&key, &run) {
+                eprintln!("{key}: its dead run {run} was not released: {why}");
+            }
+        }
+    }
+
     // A run is named for the loop that pulled it: one whose loop has gone quiet waits again.
     fn release_lost(&mut self) {
         let at = now();
@@ -680,13 +700,16 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
     }
     // How many travelers this loop is working, by the worker they were claimed for.
     let busy = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    // The runs this process is working, said at each pull.
+    let working = Arc::new(Mutex::new(Vec::<Value>::new()));
     loop {
         let left: BTreeMap<&String, usize> = {
             let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
             free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
         };
         // Pulling with nothing free still says the loop is alive.
-        match post(&format!("{url}/pull"), json!({ "worker": name, "free": left })) {
+        let mine = working.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        match post(&format!("{url}/pull"), json!({ "worker": name, "free": left, "working": mine })) {
             Err(why) => eprintln!("pull: {why}"),
             Ok(claimed) => {
                 for claim in claimed.as_array().cloned().unwrap_or_default() {
@@ -698,9 +721,12 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
                     .unwrap_or_default()
                     .to_string();
                     *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker.clone()).or_default() += 1;
-                    let (url, hooks, busy) = (url.to_string(), hooks.clone(), Arc::clone(&busy));
+                    let run = claim["traveler"]["run"].clone();
+                    working.lock().unwrap_or_else(PoisonError::into_inner).push(run.clone());
+                    let (url, hooks, busy, working) = (url.to_string(), hooks.clone(), Arc::clone(&busy), Arc::clone(&working));
                     std::thread::spawn(move || {
                         travel(&url, &hooks, claim);
+                        working.lock().unwrap_or_else(PoisonError::into_inner).retain(|r| *r != run);
                         *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker).or_default() -= 1;
                     });
                 }

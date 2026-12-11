@@ -287,6 +287,16 @@ fn a_bike_is_built_from_its_wheel_by_shell_hooks_and_survives_a_restart() {
     let _serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
     let again = until(&format!("{url}/travelers/j"), |_| true);
     assert_eq!(again["traveler"], j["traveler"]);
+
+    // A loop that pulls naming the runs it works has lost any other its name held: that one waits again.
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "bike", "key": "k", "station": "orders"})).unwrap();
+    let claimed: Value = ureq::post(&format!("{url}/pull")).send_json(json!({"worker": "loop-b", "free": {"mechanic": 1}})).unwrap().into_json().unwrap();
+    let key = claimed[0]["traveler"]["key"].as_str().unwrap().to_string();
+    assert_eq!(get(&format!("{url}/travelers/{key}")).unwrap()["traveler"]["state"], "working");
+    ureq::post(&format!("{url}/pull")).send_json(json!({"worker": "loop-b", "free": {}, "working": [claimed[0]["traveler"]["run"]]})).unwrap();
+    assert_eq!(get(&format!("{url}/travelers/{key}")).unwrap()["traveler"]["state"], "working");
+    ureq::post(&format!("{url}/pull")).send_json(json!({"worker": "loop-b", "free": {}, "working": []})).unwrap();
+    assert_eq!(get(&format!("{url}/travelers/{key}")).unwrap()["traveler"]["state"], "waiting");
     #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
     let _ = std::fs::remove_dir_all(&dir);
 }
