@@ -568,7 +568,9 @@ impl App {
         let (done, holding): (Vec<String>, Vec<String>) = keys.into_iter().partition(finished);
         // What this plant's line makes, so the book gives it nothing else.
         let makes: std::collections::BTreeSet<&str> = self.factory.config.routings.iter().map(|r| r.kind.as_str()).collect();
-        Ok(json!({ "plant": self.name, "want": holding.len() < open, "holding": holding, "done": done, "makes": makes }))
+        // One parked, its step waiting on someone outside, is held but takes none of the open places.
+        let busy = holding.iter().filter(|key| self.factory.waits(key).is_none()).count();
+        Ok(json!({ "plant": self.name, "want": busy < open, "holding": holding, "done": done, "makes": makes }))
     }
 
     /// What the order book said back: an order to take, and orders that are no longer this plant's.
