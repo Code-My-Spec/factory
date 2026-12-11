@@ -626,7 +626,9 @@ impl App {
                 self.db
                     .execute("INSERT INTO travelers (key, body) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET body = ?2", [&traveler.key, &body])
                     .map_err(|e| format!("not saved: {e}"))?;
-                self.say(json!({ "event": "traveler", "plant": self.name, "at": at, "traveler": traveler }));
+                // Whoever listens is told the step a parked traveler waits at, so the one it waits on can be asked.
+                let waits = self.factory.waits(&traveler.key).map(|step| step.name);
+                self.say(json!({ "event": "traveler", "plant": self.name, "at": at, "traveler": traveler, "waits": waits }));
             }
         }
         Ok(())

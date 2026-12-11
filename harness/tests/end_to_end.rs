@@ -469,6 +469,8 @@ else:
     let wheel = get(&format!("{url}/travelers/w")).unwrap();
     let cut: Vec<&Value> = wheel["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "cut").collect();
     assert_eq!((cut.len(), &cut[0]["note"]), (1, &json!("the long one")), "{wheel}");
+    // The server was told the step the wheel waited at, parked, for its answer.
+    assert!(told.lock().unwrap().iter().any(|said| said["traveler"]["key"] == "w" && said["waits"] == "cut"), "{:?}", told.lock().unwrap());
     // The plant keeps none of it: each message was handled once, and the server told it was read.
     wait("both read", || told.lock().unwrap().iter().filter(|said| !said["read"].is_null()).map(|said| said["read"].to_string()).collect::<std::collections::BTreeSet<_>>().len() == 2);
     assert_eq!(get(&format!("{url}/messages")).unwrap(), json!([]));

@@ -597,6 +597,13 @@ impl Factory {
         self.steps(t)?.iter().find(|s| s.name == name).cloned()
     }
 
+    /// The step the traveler `key` waits at for someone outside (a person's decision, a check), while it is parked.
+    pub fn waits(&self, key: &str) -> Option<Step> {
+        let t = self.get(key).filter(|t| t.state == State::Waiting && t.parked)?;
+        let At::Step(name) = self.at(t) else { return None };
+        self.steps(t)?.iter().find(|s| s.name == name).cloned()
+    }
+
     /// The operation of its routing the traveler is at; none at hold, or at a station its routing does not visit.
     pub fn operation(&self, t: &Traveler) -> Option<&Operation> {
         self.operations(t).iter().find(|o| o.at == t.station)
