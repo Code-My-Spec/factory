@@ -712,7 +712,8 @@ impl Factory {
 
     fn room(&self, station: &str, free: &[(&str, usize)]) -> usize {
         let Some(s) = self.config.station(station) else { return 0 };
-        let here = |waiting: bool| self.travelers.iter().filter(|t| t.station == s.name && (!waiting || t.state == State::Waiting)).count();
+        // One parked waits on someone outside, not on a worker: it takes no worker's place.
+        let here = |waiting: bool| self.travelers.iter().filter(|t| t.station == s.name && (!waiting || (t.state == State::Waiting && !t.parked))).count();
         match (s.buffer, &s.worker) {
             (Buffer::All, _) | (Buffer::None, None) => usize::MAX,
             (Buffer::Size(size), _) => size.saturating_sub(here(false)),
