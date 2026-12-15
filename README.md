@@ -58,6 +58,8 @@ curl -X POST localhost:7879/travelers/why-factories-work/evidence \
 
 Send `"rejected"` instead of `"done"` and it goes back to be written again.
 
+To build software with GitHub Spec Kit on the factory, see [factory-spec-kit](https://github.com/Code-My-Spec/factory-spec-kit).
+
 ## How it works
 
 | Word | What it means |
