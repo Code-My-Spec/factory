@@ -286,7 +286,7 @@ pub fn workflow(name: &str, steps: Vec<Step>) -> Workflow {
 }
 
 pub fn step(name: &str, actor: &str, on: &[(&str, &str)]) -> Step {
-    Step { name: name.into(), actor: actor.into(), on: map(on) }
+    Step { name: name.into(), actor: actor.into(), on: map(on), ..Step::default() }
 }
 
 pub fn routing(kind: &str, version: u32, operations: Vec<Operation>) -> Routing {

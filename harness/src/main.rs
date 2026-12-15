@@ -142,7 +142,16 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
         #[expect(clippy::let_underscore_must_use, reason = "a command that reads nothing closes its end early; that is not a failure")]
         let _ = stdin.write_all(input.to_string().as_bytes());
     }
-    let out = child.wait_with_output().map_err(|e| format!("{name}: {e}"))?;
+    // A step may give its command a deadline, in seconds; none is as good as forever.
+    let secs = input["step"]["timeout"].as_u64().filter(|&secs| secs > 0);
+    let pid = child.id();
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait_with_output()));
+    let Ok(out) = ended.recv_timeout(Duration::from_secs(secs.unwrap_or(u64::from(u32::MAX)))) else {
+        end(pid);
+        return Err(format!("{name} ran past its {} seconds and was stopped", secs.unwrap_or_default()));
+    };
+    let out = out.map_err(|e| format!("{name}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{name} ended with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -150,6 +159,22 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
         return Ok(json!({}));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("{name} did not print JSON: {e}"))
+}
+
+/// Ends a command and everything it started. They are found by parent: they share the plant's process group,
+/// so that they end with the plant, and the group cannot be ended for one of them.
+fn end(pid: u32) {
+    let all = Command::new("ps").args(["-axo", "pid=,ppid="]).output().map_or_else(|_| String::new(), |out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let all: Vec<(u32, u32)> = all.lines().filter_map(|line| line.split_whitespace().map(str::parse).collect::<Result<Vec<u32>, _>>().ok()).filter_map(|pair| Some((*pair.first()?, *pair.get(1)?))).collect();
+    let mut tree = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        tree.extend(all.iter().filter(|(_, of)| *of == parent).map(|(child, _)| *child));
+        next += 1;
+    }
+    if let Err(why) = Command::new("kill").args(tree.iter().map(u32::to_string)).status() {
+        eprintln!("{pid} was not stopped: {why}");
+    }
 }
 
 // ---- serve
@@ -812,7 +837,15 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
     while !claim["step"].is_null() {
         let name = claim["step"]["name"].clone();
         // A command that cannot be run, or fails, is an exception: nothing routes it, so the traveler goes to hold.
-        let said = run_hook(&hooks.perform, &claim);
+        let mut said = run_hook(&hooks.perform, &claim);
+        // An error is tried again as often as the step says, after a longer wait each time: most are a rate limit or the network.
+        for again in 1..=claim["step"]["retries"].as_u64().unwrap_or(0) {
+            if said["verdict"] != "error" {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(30 * again));
+            said = run_hook(&hooks.perform, &claim);
+        }
         let mut evidence = said["evidence"].as_array().cloned().unwrap_or_default();
         if said["verdict"].is_null() {
             if let Err(why) = post(&format!("{at}/evidence"), json!({ "run": run, "evidence": evidence })) {
@@ -842,4 +875,20 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
 
 fn run_hook(command: &[String], input: &Value) -> Value {
     run(command, input).unwrap_or_else(|why| json!({ "verdict": "error", "note": why }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_past_its_step_s_deadline_is_stopped_with_what_it_started() {
+        let command = ["sh".to_string(), "-c".into(), "sleep 30 & echo $! >&2; wait".into()];
+        let started = std::time::Instant::now();
+        let why = run(&command, &json!({ "step": { "name": "slow", "timeout": 1 } })).unwrap_err();
+        assert!(why.contains("ran past its 1 seconds"), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // No deadline, no stop.
+        assert_eq!(run(&["true".to_string()], &json!({ "step": { "name": "quick" } })).unwrap(), json!({}));
+    }
 }

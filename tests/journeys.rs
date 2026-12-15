@@ -355,3 +355,33 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     f.record("a", None, vec![Evidence::new("inspect", DONE)]).unwrap();
     assert_eq!(is(&f, "a"), here("bench", State::Finished));
 }
+
+#[test]
+fn a_step_past_its_limit_or_the_same_failure_three_times_ends_stuck() {
+    // The same failure, three times running.
+    let mut f = start(7);
+    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
+    let (_, run) = claim(&mut f, "loop", "mechanic");
+    for _ in 0..2 {
+        say(&mut f, "a", &run, "cut", DONE);
+        say(&mut f, "a", &run, "measure", "failed");
+        assert_eq!(step(&f, "a"), "cut");
+    }
+    say(&mut f, "a", &run, "cut", DONE);
+    say(&mut f, "a", &run, "measure", "failed");
+    assert_eq!(is(&f, "a"), here(HOLD, State::Waiting));
+    assert_eq!(f.get("a").unwrap().evidence.last().unwrap().verdict, STUCK);
+
+    // A step worked as often as its limit allows, each failure a new one.
+    let mut f = start(7);
+    let cut = f.config.workflows.iter_mut().flat_map(|w| &mut w.steps).find(|s| s.name == "cut").unwrap();
+    cut.limit = 2;
+    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
+    let (_, run) = claim(&mut f, "loop", "mechanic");
+    for why in ["too long", "too short"] {
+        say(&mut f, "a", &run, "cut", DONE);
+        f.record("a", Some(&run), vec![Evidence::new("measure", "failed").note(why)]).unwrap();
+    }
+    assert_eq!(is(&f, "a"), here(HOLD, State::Waiting));
+    assert_eq!(f.get("a").unwrap().evidence.last().unwrap().verdict, STUCK);
+}

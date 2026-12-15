@@ -18,6 +18,8 @@ pub const DONE: &str = "done";
 /// The evidence a traveler is given each time it comes to rest at a station.
 pub const ARRIVED: &str = "arrived";
 /// How an operation ends when its steps are done but evidence it produces is missing.
+/// The verdict of a workflow that ended because a step ran past its limit, or the same failure came three times.
+pub const STUCK: &str = "stuck";
 pub const INSUFFICIENT: &str = "insufficient";
 
 #[derive(Clone, Debug, Default)]
@@ -37,6 +39,14 @@ pub struct Step {
     pub actor: String,
     /// Verdict to the step the work goes back to, inside the operation.
     pub on: BTreeMap<String, String>,
+    /// How many times it may be worked in one visit; 0 is no limit. Past it the workflow ends `stuck`.
+    pub limit: usize,
+    /// Seconds its command may run; 0 is no deadline. The engine does not read this; whoever runs the command does.
+    pub timeout: u64,
+    /// How many more times a command that ends in error is run. The engine does not read this.
+    pub retries: u64,
+    /// Which model does it. The engine does not read this; a hook does.
+    pub model: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -580,7 +590,17 @@ impl Factory {
                 Some(DONE) => before = mine,
                 // A verdict no step routes ends the workflow, for the routing to send on.
                 Some(verdict) if !step.on.contains_key(verdict) => return At::Ended(verdict.into()),
-                _ => return At::Step(step.name.clone()),
+                _ => {
+                    // Sent back three times running for the same reason: another try would be the fourth.
+                    let same = sent_back.and_then(|i| visit.get(i)).is_some_and(|back| {
+                        let last = visit.iter().rev().filter(|e| e.name == back.name).take(3);
+                        last.filter(|e| e.verdict == back.verdict && e.note == back.note).count() == 3
+                    });
+                    if same || (step.limit > 0 && visit.iter().filter(|e| e.name == step.name).count() >= step.limit) {
+                        return At::Ended(STUCK.into());
+                    }
+                    return At::Step(step.name.clone());
+                }
             }
         }
         if self.missing(t).is_empty() {
