@@ -115,6 +115,10 @@ fn signed_in_to(url: String, state_dir: &str) -> Result<(), String> {
     SERVER.set((url, state_dir.to_string())).map_err(|(url, _)| format!("{url}: this plant is already given a server"))
 }
 
+// One command is started at a time: on a Mac a pipe is made, then marked not to be inherited, and a command
+// started in between by another thread keeps this one's input open, so it never sees its input end.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Runs a hook: `input` on its standard input, its standard output read as JSON.
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn run(command: &[String], input: &Value) -> Result<Value, String> {
@@ -126,6 +130,7 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
             child.env("FACTORY_SERVER", base).env("FACTORY_TOKEN", token);
         }
     }
+    let starting = STARTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = child
         .args(args)
         // For a script that would sooner not read JSON.
@@ -136,7 +141,9 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{name}: {e}"))?;
+        .map_err(|e| format!("{name}: {e}"));
+    drop(starting);
+    let mut child = child?;
     // A command that reads nothing closes its end early; that is not a failure.
     if let Some(mut stdin) = child.stdin.take() {
         #[expect(clippy::let_underscore_must_use, reason = "a command that reads nothing closes its end early; that is not a failure")]
@@ -890,5 +897,28 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         // No deadline, no stop.
         assert_eq!(run(&["true".to_string()], &json!({ "step": { "name": "quick" } })).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn a_command_sees_its_input_end_while_others_started_beside_it_still_run() {
+        let together = std::sync::Arc::new(std::sync::Barrier::new(200));
+        let slowest = (0..200)
+            .map(|n| {
+                let together = std::sync::Arc::clone(&together);
+                std::thread::spawn(move || {
+                    // Half read their input to its end; half are held and read nothing.
+                    let script = if n % 2 == 0 { "cat >/dev/null" } else { "sleep 5" };
+                    together.wait();
+                    let started = std::time::Instant::now();
+                    run(&["sh".to_string(), "-c".into(), script.into()], &json!({})).unwrap();
+                    if n % 2 == 0 { started.elapsed() } else { Duration::ZERO }
+                })
+            })
+            .collect::<Vec<_>>() // all started before any is waited for
+            .into_iter()
+            .filter_map(|reader| reader.join().ok())
+            .max()
+            .unwrap_or_default();
+        assert!(slowest < Duration::from_secs(3), "a reader waited {slowest:?} on a held command");
     }
 }
