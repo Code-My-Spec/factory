@@ -6,6 +6,8 @@ Set up the stations. Give each step to an AI agent, a script or a person. Nothin
 
 Write blog posts, build software, answer support tickets, close the books. If you can write down the steps, you can put them on a line.
 
+New to the idea? Read [what a software factory is](https://codemyspec.com/blog/software-factory). For a full software line built on this engine, see the [CodeMySpec harness](https://github.com/Code-My-Spec/codemyspec-harness).
+
 ```mermaid
 flowchart LR
   ideas --> draft
