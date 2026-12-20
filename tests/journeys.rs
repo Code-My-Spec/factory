@@ -357,6 +357,23 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
 }
 
 #[test]
+fn a_work_parked_at_a_step_the_line_lost_is_worked_again_when_the_factory_starts() {
+    let mut f = Factory::new(shop()).unwrap();
+    f.place("repair", "a", "bench").unwrap();
+    work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected);
+    // The same line: it still waits on the inspection.
+    let f = Factory::load(shop(), f.travelers).unwrap();
+    assert!(f.get("a").unwrap().parked);
+    // The line no longer inspects: nothing would ever come for it, so it is not parked.
+    let mut line = shop();
+    for workflow in &mut line.workflows {
+        workflow.steps.retain(|step| step.name != "inspect");
+    }
+    let f = Factory::load(line, f.travelers).unwrap();
+    assert!(!f.get("a").unwrap().parked);
+}
+
+#[test]
 fn a_step_past_its_limit_or_the_same_failure_three_times_ends_stuck() {
     // The same failure, three times running.
     let mut f = start(7);

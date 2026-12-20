@@ -330,6 +330,9 @@ pub struct Traveler {
     /// Its step waits on someone outside: no worker claims it until evidence is recorded on it.
     #[cfg_attr(feature = "json", serde(default))]
     pub parked: bool,
+    /// The step it was parked at. A line changed under it may no longer wait there.
+    #[cfg_attr(feature = "json", serde(default))]
+    pub waits_at: String,
     /// The assembly whose parts last listed it.
     #[cfg_attr(feature = "json", serde(default))]
     pub part_of: Option<String>,
@@ -402,7 +405,13 @@ impl Factory {
         // Run names are never given out twice, so a lost run's late evidence is always refused.
         let number = |run: &Option<String>| run.as_ref()?.rsplit('#').next()?.parse::<usize>().ok();
         let runs = travelers.iter().flat_map(|t| t.evidence.iter().map(|e| &e.run).chain([&t.run])).filter_map(number).max();
-        Ok(Factory { config, travelers, runs: runs.unwrap_or(0) })
+        let mut factory = Factory { config, travelers, runs: runs.unwrap_or(0) };
+        // Seen live: a line lost the step a work was parked at, and the work waited there for good.
+        let moved: Vec<String> = factory.travelers.iter().filter(|t| t.parked && factory.at(t) != At::Step(t.waits_at.clone())).map(|t| t.key.clone()).collect();
+        for t in factory.travelers.iter_mut().filter(|t| moved.contains(&t.key)) {
+            t.parked = false;
+        }
+        Ok(factory)
     }
 
     pub fn get(&self, key: &str) -> Option<&Traveler> {
@@ -438,6 +447,7 @@ impl Factory {
                     pulled_in: false,
                     part_of: None,
                     parked: false,
+                    waits_at: String::new(),
                     note: None,
                     after: vec![],
                     evidence: vec![],
@@ -543,8 +553,10 @@ impl Factory {
     /// no worker is given it again until evidence is recorded on it.
     pub fn park(&mut self, key: &str, run: &str) -> Result<(), String> {
         self.release(key, run)?;
-        if let Some(t) = self.get_mut(key) {
+        let at = self.get(key).map(|t| self.at(t));
+        if let (Some(t), Some(At::Step(step))) = (self.get_mut(key), at) {
             t.parked = true;
+            t.waits_at = step;
         }
         Ok(())
     }

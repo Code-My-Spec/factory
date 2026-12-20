@@ -358,7 +358,16 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                 let frame: Value = serde_json::from_str(&text).map_err(|e| format!("a frame that is not JSON: {e}"))?;
                 let (reference, event, payload) = (frame[1].as_str().unwrap_or_default(), frame[3].as_str().unwrap_or_default(), &frame[4]);
                 match event {
-                    "phx_reply" if reference == join && payload["status"] == "ok" => (joined, ask) = (true, true),
+                    "phx_reply" if reference == join && payload["status"] == "ok" => {
+                        (joined, ask) = (true, true);
+                        // A server that restarted has forgotten what waits on it: it is told again.
+                        let app = lock();
+                        let waiting: Vec<Value> = app.factory.travelers.iter().filter_map(|t| Some((t, app.factory.waits(&t.key)?.name))).map(|(t, waits)| json!({ "event": "traveler", "plant": app.name, "at": now(), "traveler": t, "waits": waits })).collect();
+                        drop(app);
+                        for event in waiting {
+                            push(&mut socket, topic, "event", event)?;
+                        }
+                    }
                     "phx_reply" if reference == join => return Err(format!("the join of {topic} was refused: {}", payload["response"])),
                     "phx_reply" if sending.contains_key(reference) => {
                         if let Some(message) = sending.remove(reference).filter(|_| payload["status"] != "ok") {
