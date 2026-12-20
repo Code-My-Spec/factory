@@ -87,13 +87,13 @@ The engine in `src` is pure Rust, with no storage, files or clock. The `harness`
 
 ## Build your own with a skill
 
-`skills/factory-builder/` is a skill for Claude Code and other agents that read skills. It interviews you about your process, designs the line on paper, writes the config and the step runner, and walks every route in a dry run before an agent spends anything. Copy the folder into `.claude/skills/` in your project and say "build a factory".
+The skills that build on this engine live in the Foreman plugin for Claude Code: [Code-My-Spec/plugins, `plugins/foreman/skills`](https://github.com/Code-My-Spec/plugins/tree/main/plugins/foreman/skills).
 
-`sh skills/factory-builder/check.sh path/to/factory.json` checks a config on its own.
+- `factory-builder` walks you from an interview to a running `factory.json` and step runner.
+- `tooling-builder` equips one worker at one station: its skills, MCP config, scripts and guardrails.
+- `stack-plugin-builder` adds a language or framework to the CodeMySpec harness.
 
-## Equip a worker with a skill
-
-`skills/tooling-builder/` is the second skill. The engine moves the work. The tooling at each station is what makes the worker good at it. This skill builds one worker's tooling as a folder: its skills, its MCP config, its scripts and its guardrails. `equip.py` hands the folder to the agent and checks afterwards that it stayed out of the files it was told to. The Django line uses it: see `tooling/` in [factory-django](https://github.com/Code-My-Spec/factory-django).
+A worked example built with them: [factory-django](https://github.com/Code-My-Spec/factory-django).
 
 ## Contribute
 
