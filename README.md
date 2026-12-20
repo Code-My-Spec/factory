@@ -91,6 +91,10 @@ The engine in `src` is pure Rust, with no storage, files or clock. The `harness`
 
 `sh skills/factory-builder/check.sh path/to/factory.json` checks a config on its own.
 
+## Equip a worker with a skill
+
+`skills/tooling-builder/` is the second skill. The engine moves the work. The tooling at each station is what makes the worker good at it. This skill builds one worker's tooling as a folder: its skills, its MCP config, its scripts and its guardrails. `equip.py` hands the folder to the agent and checks afterwards that it stayed out of the files it was told to. The Django line uses it: see `tooling/` in [factory-django](https://github.com/Code-My-Spec/factory-django).
+
 ## Contribute
 
 The most useful things right now:
