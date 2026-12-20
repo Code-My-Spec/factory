@@ -13,8 +13,9 @@ AGENT = ["claude", "-p", "--permission-mode", "acceptEdits"]
 
 
 def rejection(traveler):
-    """What a person said when they last sent the work back, or ''."""
-    notes = [e.get("note", "") for e in traveler.get("evidence", []) if e.get("verdict") == "rejected"]
+    """The latest thing said about this work: a rejection, a failed check, or a note clearing a hold. Or ''."""
+    notes = [e.get("note") or "" for e in traveler.get("evidence", [])
+             if e.get("verdict") in ("rejected", "failed") or e.get("name") == "fix"]
     return notes[-1] if notes else ""
 
 
