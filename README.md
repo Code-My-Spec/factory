@@ -51,6 +51,14 @@ curl -X POST localhost:7879/travelers \
   -d '{"kind": "post", "key": "why-factories-work", "station": "ideas"}'
 ```
 
+The reply says `"state": "finished"`. That is the state of the post at the `ideas` station, which has no work to do, so it moves on by itself.
+
+The workers' terminal prints each step as it starts and ends. To see where the post is at any time:
+
+```sh
+curl -s localhost:7879/travelers/why-factories-work
+```
+
 Claude writes the post to `posts/why-factories-work.md`, and a script checks its length. Then it stops and waits for you. Read it, and approve it:
 
 ```sh
@@ -58,7 +66,7 @@ curl -X POST localhost:7879/travelers/why-factories-work/evidence \
   -d '{"evidence": [{"name": "approve", "verdict": "done"}]}'
 ```
 
-Send `"rejected"` instead of `"done"` and it goes back to be written again.
+Send `"rejected"` instead of `"done"`, with a `"note"` beside it saying why, and it goes back to be written again. If you have `jq`, the writer is given your note.
 
 To build software with GitHub Spec Kit on the factory, see [factory-spec-kit](https://github.com/Code-My-Spec/factory-spec-kit).
 

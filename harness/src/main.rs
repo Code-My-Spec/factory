@@ -738,6 +738,7 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
     let busy = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     // The runs this process is working, said at each pull.
     let working = Arc::new(Mutex::new(Vec::<Value>::new()));
+    eprintln!("working for {url}: waiting for travelers");
     loop {
         let left: BTreeMap<&String, usize> = {
             let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
@@ -843,6 +844,8 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
     };
     while !claim["step"].is_null() {
         let name = claim["step"]["name"].clone();
+        // Said so a person watching the loop can tell it is working.
+        eprintln!("{key}: {} started", name.as_str().unwrap_or_default());
         // A command that cannot be run, or fails, is an exception: nothing routes it, so the traveler goes to hold.
         let mut said = run_hook(&hooks.perform, &claim);
         // An error is tried again as often as the step says, after a longer wait each time: most are a rate limit or the network.
@@ -863,9 +866,11 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
             }
             // Parked first: an answer that comes at once finds the traveler waiting, not mid-step.
             send(&said);
+            eprintln!("{key}: {} waits on a person", name.as_str().unwrap_or_default());
             return;
         }
         send(&said);
+        eprintln!("{key}: {} {}", name.as_str().unwrap_or_default(), said["verdict"].as_str().unwrap_or_default());
         evidence.push(json!({ "name": name, "verdict": said["verdict"], "note": said["note"].as_str().unwrap_or_default() }));
         if !hooks.check.is_empty() {
             let judged = run_hook(&hooks.check, &json!({ "step": claim["step"], "traveler": claim["traveler"], "evidence": evidence }));
