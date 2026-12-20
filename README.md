@@ -85,6 +85,12 @@ All of that is one JSON file. The steps themselves are any command you like: it 
 
 The engine in `src` is pure Rust, with no storage, files or clock. The `harness` adds those: it keeps the travelers in SQLite, answers HTTP and runs your commands.
 
+## Build your own with a skill
+
+`skills/factory-builder/` is a skill for Claude Code and other agents that read skills. It interviews you about your process, designs the line on paper, writes the config and the step runner, and walks every route in a dry run before an agent spends anything. Copy the folder into `.claude/skills/` in your project and say "build a factory".
+
+`sh skills/factory-builder/check.sh path/to/factory.json` checks a config on its own.
+
 ## Contribute
 
 The most useful things right now:
