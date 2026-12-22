@@ -521,7 +521,8 @@ impl Factory {
     /// with no run, from outside (a person's decision, a deploy). A run that
     /// does not hold the traveler is refused. When the evidence ends the
     /// workflow the traveler is finished where it is, or sent where its
-    /// routing says.
+    /// routing says. Evidence named `hold` from outside sends it to hold, at
+    /// the end of the step a run is on.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn record(&mut self, key: &str, run: Option<&str>, evidence: Vec<Evidence>) -> Result<(), String> {
         let i = match run {
@@ -540,6 +541,13 @@ impl Factory {
             t.evidence.push(e);
         }
         self.settle(i);
+        // Someone outside asked for it to be held, by evidence named so: it goes once no run is in the middle of a step.
+        let t = &self.travelers[i];
+        let between = t.state == State::Waiting || t.state == State::Working && run.is_some();
+        if let Some(ask) = t.visit().iter().rev().find(|e| e.name == HOLD).filter(|_| between && t.station != HOLD && self.steps(t).is_some()) {
+            let note = ask.note.clone();
+            self.move_to(i, HOLD, "held", &note);
+        }
         Ok(())
     }
 

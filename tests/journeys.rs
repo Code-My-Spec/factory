@@ -318,6 +318,30 @@ impl Hooks for Inspected {
 }
 
 #[test]
+fn a_work_asked_to_be_held_stops_when_the_step_it_is_on_ends() {
+    let mut f = Factory::new(shop()).unwrap();
+    f.place("repair", "a", "bench").unwrap();
+    let (key, run) = claim(&mut f, "loop", "mechanic");
+    let on = step(&f, &key);
+    f.record(&key, None, vec![Evidence::new(HOLD, "held").note("a fix is coming")]).unwrap();
+    assert_eq!((is(&f, "a"), step(&f, "a")), (here("bench", State::Working), on.clone()), "it was stopped in the middle of a step");
+    say(&mut f, &key, &run, &on, DONE);
+    assert_eq!(is(&f, "a"), here(HOLD, State::Waiting));
+    let last = f.get("a").unwrap().evidence.last().unwrap();
+    assert_eq!((last.verdict.as_str(), last.note.as_str()), ("held", "a fix is coming"));
+
+    // Sent on, it goes back where it was, and is not held for the same word again.
+    f.record("a", None, vec![Evidence::new("resolve", DONE)]).unwrap();
+    f.place("repair", "a", "bench").unwrap();
+    assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected), ["a"]);
+    assert_eq!(is(&f, "a"), here("bench", State::Waiting));
+
+    // One parked for someone outside is in no step: it is held at once.
+    f.record("a", None, vec![Evidence::new(HOLD, "held")]).unwrap();
+    assert_eq!(is(&f, "a"), here(HOLD, State::Waiting));
+}
+
+#[test]
 fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     let mut f = Factory::new(shop()).unwrap();
     f.place("repair", "a", "bench").unwrap();
