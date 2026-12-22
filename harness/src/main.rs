@@ -907,7 +907,7 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
         }
         send(&said);
         eprintln!("{key}: {} {}", name.as_str().unwrap_or_default(), said["verdict"].as_str().unwrap_or_default());
-        evidence.push(json!({ "name": name, "verdict": said["verdict"], "note": said["note"].as_str().unwrap_or_default() }));
+        evidence.push(json!({ "name": name, "verdict": said["verdict"], "note": said["note"].as_str().unwrap_or_default(), "pointer": said["pointer"].as_str().unwrap_or_default() }));
         if !hooks.check.is_empty() {
             let judged = run_hook(&hooks.check, &json!({ "step": claim["step"], "traveler": claim["traveler"], "evidence": evidence }));
             if judged["verdict"].as_str().is_some_and(|verdict| verdict != DONE) {
