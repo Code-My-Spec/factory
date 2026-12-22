@@ -244,6 +244,16 @@ fn journey_8_a_bike_waits_for_its_wheels() {
     assert!(work(&mut f, "loop", all, &mut Outside).is_empty());
     f.record("k", None, vec![Evidence::new(NEEDS, DONE).pointer("s1")]).unwrap();
     assert_eq!(work(&mut f, "loop", all, &mut Outside), ["k"]);
+
+    // What a run says it needs is added to what was said from outside meanwhile, and does not undo it.
+    f.place("wheel", "w", "orders").unwrap();
+    let (key, run) = claim(&mut f, "loop", "planner");
+    f.record(&key, None, vec![Evidence::new(NEEDS, DONE).pointer("s9")]).unwrap();
+    f.record(&key, Some(&run), vec![Evidence::new(NEEDS, DONE).pointer("s1")]).unwrap();
+    assert_eq!(f.get(&key).unwrap().needs(), ["s1", "s9"]);
+    // Said from outside again, it is the whole kit: so a kit can be cleared.
+    f.record(&key, None, vec![Evidence::new(NEEDS, DONE)]).unwrap();
+    assert!(f.get(&key).unwrap().needs().is_empty());
 }
 
 /// An engineer's own world: its measures fail the first time, and its sorter is out.

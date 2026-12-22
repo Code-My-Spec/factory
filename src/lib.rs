@@ -331,10 +331,20 @@ impl Traveler {
         self.evidence.iter().any(|e| e.name == name)
     }
 
-    /// The keys of its kit: what it cannot be started without.
+    /// The keys of its kit: what it cannot be started without. What someone
+    /// outside says is the whole kit; what a run says after them adds to it,
+    /// since the run may have begun before they spoke.
     pub fn needs(&self) -> Vec<&str> {
-        let said = self.evidence.iter().rev().find(|e| e.name == NEEDS).map_or("", |e| e.pointer.as_str());
-        said.split(',').map(str::trim).filter(|key| !key.is_empty()).collect()
+        let mut said = self.evidence.iter().rev().filter(|e| e.name == NEEDS);
+        let last = said.next();
+        let outside = last.filter(|e| e.run.is_some()).and_then(|_| said.find(|e| e.run.is_none()));
+        let mut keys: Vec<&str> = vec![];
+        for key in last.into_iter().chain(outside).flat_map(|e| e.pointer.split(',')).map(str::trim) {
+            if !key.is_empty() && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
     }
 
     /// What was recorded since it last came to rest at a station.
