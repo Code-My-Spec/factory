@@ -5,7 +5,7 @@
 //!                 [--name plant] [--orders <ws url> --topic <topic>]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
-//!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] [--free mechanic=2 ...]
+//!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] [--free mechanic=2 ...] [--until <file>]
 //!
 //! `serve` is the factory: one per project, beside the repository. `work` is a
 //! loop that asks it for work and runs the steps.
@@ -19,6 +19,8 @@
 //!
 //! `work` with no `--free` is every worker of the factory, as many as its lines
 //! have places for. `--free` names the workers this loop is, and how many.
+//! With `--until`, it takes nothing more once that file exists, and ends when the steps it is on are done:
+//! touch the file to replace a busy loop without losing a step.
 //!
 //! On the channel the plant pushes `take` with what it holds, what it has
 //! finished and that it wants another order, each time any of those change;
@@ -51,6 +53,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,9 +101,9 @@ fn main() {
             let free: BTreeMap<String, usize> = free.filter_map(|(name, n)| Some((name.to_string(), n.parse().ok()?))).collect();
             let server = flag("--server", "");
             let signed_in = if server.is_empty() { Ok(()) } else { signed_in_to(server, &state_dir) };
-            signed_in.and_then(|()| work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), &free))
+            signed_in.and_then(|()| work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), &free, &flag("--until", "")))
         }
-        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ...".into()),
+        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ... [--until <file>]".into()),
     };
     if let Err(why) = done {
         eprintln!("{why}");
@@ -756,7 +759,9 @@ fn hands(config: &Config) -> BTreeMap<String, usize> {
 }
 
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
-fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), String> {
+/// Ends once the file `until` exists and every step it was on is done: a loop that is to be replaced loses nothing.
+fn work(url: &str, name: &str, free: &BTreeMap<String, usize>, until: &str) -> Result<(), String> {
+    let until: Option<PathBuf> = (!until.is_empty()).then(|| until.into());
     let config: Value = ureq::get(&format!("{url}/config")).call().map_err(|e| format!("{url}: {e}"))?.into_json().map_err(|e| e.to_string())?;
     let hooks: Commands = serde_json::from_value(json!({ "perform": config["hooks"]["perform"], "check": config["hooks"]["check"], "message": config["hooks"]["message"] })).map_err(|e| e.to_string())?;
     if hooks.perform.is_empty() {
@@ -770,6 +775,18 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
     let working = Arc::new(Mutex::new(Vec::<Value>::new()));
     eprintln!("working for {url}: waiting for travelers");
     loop {
+        if until.as_ref().is_some_and(|file| file.exists()) {
+            if busy.lock().unwrap_or_else(PoisonError::into_inner).values().all(|n| *n == 0) {
+                return Ok(());
+            }
+            // Still alive, and taking nothing: what it holds is not given to another.
+            let mine = working.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Err(why) = post(&format!("{url}/pull"), json!({ "worker": name, "free": {}, "working": mine })) {
+                eprintln!("pull: {why}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         let left: BTreeMap<&String, usize> = {
             let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
             free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
@@ -789,9 +806,9 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
                     *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker.clone()).or_default() += 1;
                     let run = claim["traveler"]["run"].clone();
                     working.lock().unwrap_or_else(PoisonError::into_inner).push(run.clone());
-                    let (url, hooks, busy, working) = (url.to_string(), hooks.clone(), Arc::clone(&busy), Arc::clone(&working));
+                    let (url, hooks, until, busy, working) = (url.to_string(), hooks.clone(), until.clone(), Arc::clone(&busy), Arc::clone(&working));
                     std::thread::spawn(move || {
-                        travel(&url, &hooks, claim);
+                        travel(&url, &hooks, claim, until.as_deref());
                         working.lock().unwrap_or_else(PoisonError::into_inner).retain(|r| *r != run);
                         *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker).or_default() -= 1;
                     });
@@ -858,9 +875,9 @@ fn read(url: &str, hooks: &Commands, given: &Value) {
     }
 }
 
-// Works one claimed traveler, step by step, until its run ends or a step is not yet done.
+// Works one claimed traveler, step by step, until its run ends, a step is not yet done, or the loop is to end.
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
-fn travel(url: &str, hooks: &Commands, mut claim: Value) {
+fn travel(url: &str, hooks: &Commands, mut claim: Value, until: Option<&Path>) {
     let key = claim["traveler"]["key"].as_str().unwrap_or_default().to_string();
     let run = claim["traveler"]["run"].clone();
     let at = format!("{url}/travelers/{key}");
@@ -911,6 +928,12 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value) {
             Ok(next) => next,
             Err(why) => return eprintln!("{key}: {why}"),
         };
+        if !claim["step"].is_null() && until.is_some_and(Path::exists) {
+            if let Err(why) = post(&format!("{at}/release"), json!({ "run": run })) {
+                eprintln!("{key}: not given back: {why}");
+            }
+            return;
+        }
     }
 }
 

@@ -437,6 +437,36 @@ fn a_plant_signs_in_by_the_device_grant_and_dials_with_its_token() {
 }
 
 #[test]
+fn a_loop_told_to_end_finishes_the_step_it_is_on_and_the_next_loop_goes_on_from_there() {
+    let dir = std::env::temp_dir().join(format!("harness-until-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(example(&dir, "http://127.0.0.1:9/none")).unwrap()).unwrap();
+    // Cutting takes long enough for the loop to be told to end in the middle of it.
+    let (perform, file, cutting) = (dir.join("perform.sh"), dir.join("replaced"), dir.join("cutting"));
+    std::fs::write(&perform, format!("#!/bin/sh\n[ \"$FACTORY_STEP\" = cut ] && touch '{}' && sleep 2\nexec sh \"{}/example/perform.sh\"\n", cutting.display(), env!("CARGO_MANIFEST_DIR"))).unwrap();
+    config["hooks"]["perform"] = json!(["sh", perform]);
+    std::fs::write(dir.join("factory.json"), config.to_string()).unwrap();
+    let port = free_port().to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", dir.join("factory.db").to_str().unwrap(), "--port", &port]);
+    until(&format!("{url}/config"), |_| true);
+    let mut old = harness(&["work", "--url", &url, "--name", "old", "--until", file.to_str().unwrap()]);
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "wheel", "key": "w", "station": "orders"})).unwrap();
+    wait("the cut started", || cutting.exists());
+    std::fs::write(&file, "").unwrap();
+    assert!(old.0.wait().unwrap().success());
+
+    // The cut it was on counts, nothing after it was begun, and the wheel is free for another.
+    let w = get(&format!("{url}/travelers/w")).unwrap()["traveler"].clone();
+    let steps = |w: &Value| w["evidence"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).filter(|n| ["cut", "measure"].contains(&n.as_str())).collect::<Vec<_>>();
+    assert_eq!((steps(&w), &w["state"]), (vec!["cut".to_string()], &json!("waiting")));
+    std::fs::remove_file(&file).unwrap();
+    let _new = harness(&["work", "--url", &url, "--name", "new", "--until", file.to_str().unwrap()]);
+    let w = until(&format!("{url}/travelers/w"), at("packed", "waiting"));
+    assert_eq!(steps(&w["traveler"])[1], "measure");
+}
+
+#[test]
 fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() {
     let dir = std::env::temp_dir().join(format!("harness-messages-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
