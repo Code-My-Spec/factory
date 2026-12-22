@@ -22,6 +22,6 @@
     ]}
   ],
   "hold": {"worker": "editor", "run": "fix"},
-  "hooks": {"perform": ["sh", "examples/blog/step.sh"], "check": [], "parts": []},
+  "hooks": {"perform": ["sh", "examples/blog/step.sh"]},
   "events": []
 }

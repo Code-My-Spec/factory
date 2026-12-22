@@ -1,7 +1,7 @@
 //! The nine journeys that spec the factory, each with the factory it starts
 //! from. The tests walk them; the page lets a person walk them by hand.
 
-use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Line, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
+use crate::{BTreeMap, Config, Evidence, Factory, Hold, Hooks, Line, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE, NEEDS};
 
 pub struct Journey {
     pub title: &'static str,
@@ -53,7 +53,7 @@ pub fn journeys() -> Vec<Journey> {
             title: "Two kinds take different routings",
             on: SHOP,
             steps: &[
-                "Pull with planner free 2. Both repairs are at sorting under one run; the wheel is at drawing.",
+                "Pull with planner free 2. Both repairs are at sorting; the wheel, last, waits for a planner.",
                 "Finish them. Pull with mechanic free 1: the bench takes the lowest position, whatever its kind.",
                 "The wheel never visits sorting, and the repairs never visit drawing.",
             ],
@@ -101,12 +101,18 @@ pub fn journeys() -> Vec<Journey> {
             title: "A bike waits for its wheels",
             on: SHOP,
             steps: &[
-                "Only the bike j is placed. Pull: its parts s1 and s2 are issued travelers, from outside's answer.",
-                "j stays at orders while either wheel has yet to be boxed.",
+                "The bike j is first in orders, and needs the wheels s1 and s2: it says so on its traveler.",
+                "Pull. j stays in stock while either wheel has yet to be boxed, and the wheels go past it.",
                 "Draw, make and box both wheels. Now the bench takes j.",
-                "A wheel the bike no longer lists goes to hold (the tests do this; here j's parts are fixed).",
             ],
-            start: || with(shop(), "bike", "orders", &["j"]),
+            start: || {
+                let mut f = with(shop(), "bike", "orders", &["j"]);
+                for wheel in ["s1", "s2"] {
+                    f.place("wheel", wheel, "orders").unwrap();
+                }
+                f.record("j", None, vec![Evidence::new(NEEDS, DONE).pointer("s1, s2")]).unwrap();
+                f
+            },
         },
         Journey {
             title: "An engineer plugs in their own world",
@@ -123,7 +129,7 @@ pub fn journeys() -> Vec<Journey> {
 }
 
 /// The outside world of the fixtures: says done to every step, leaves what the
-/// make and draw workflows produce, and knows what `j` is made of.
+/// make and draw workflows produce.
 pub struct Outside;
 
 impl Hooks for Outside {
@@ -134,13 +140,6 @@ impl Hooks for Outside {
             _ => None,
         };
         made.into_iter().chain([Evidence::new(&step.name, DONE)]).collect()
-    }
-
-    fn parts(&self, traveler: &Traveler) -> Vec<(String, String)> {
-        match traveler.key.as_str() {
-            "j" => vec![("wheel".into(), "s1".into()), ("wheel".into(), "s2".into())],
-            _ => vec![],
-        }
     }
 }
 
@@ -157,7 +156,7 @@ fn with(config: Config, kind: &str, stock: &str, keys: &[&str]) -> Factory {
 pub fn jira() -> Config {
     Config {
         stocks: vec!["bugs".into(), "backlog".into(), "done".into()],
-        lines: vec![line("build", 2, vec![station("doing", "dev", Buffer::None)]), line("review", 1, vec![station("review", "reviewer", Buffer::None)])],
+        lines: vec![line("build", 2, vec![station("doing", "dev")]), line("review", 1, vec![station("review", "reviewer")])],
         workers: vec![worker("dev", false), worker("reviewer", true), worker("lead", true)],
         workflows: vec![
             workflow("build", vec![step("work", "dev", &[])]),
@@ -189,8 +188,8 @@ pub fn shop() -> Config {
     Config {
         stocks: vec!["orders".into(), "packed".into(), "shipped".into()],
         lines: vec![
-            line("office", 0, vec![station("sorting", "planner", Buffer::All), station("drawing", "planner", Buffer::None)]),
-            line("workshop", 0, vec![station("bench", "mechanic", Buffer::None)]),
+            line("office", 0, vec![station("sorting", "planner"), station("drawing", "planner")]),
+            line("workshop", 0, vec![station("bench", "mechanic")]),
         ],
         workers: vec![worker("planner", false), worker("mechanic", false), worker("foreman", false)],
         workflows: vec![
@@ -224,7 +223,7 @@ pub fn shop() -> Config {
                 1,
                 vec![
                     op("orders", None),
-                    Operation { demands: vec![Demand::Parts("boxed".into())], ..bench() },
+                    Operation { kit: Some("boxed".into()), ..bench() },
                     packed(),
                     shipped(),
                 ],
@@ -249,8 +248,8 @@ pub fn line(name: &str, count: usize, stations: Vec<Station>) -> Line {
     Line { name: name.into(), count, stations }
 }
 
-pub fn station(name: &str, worker: &str, buffer: Buffer) -> Station {
-    Station { name: name.into(), worker: worker.into(), buffer }
+pub fn station(name: &str, worker: &str) -> Station {
+    Station { name: name.into(), worker: worker.into() }
 }
 
 pub fn worker(name: &str, person: bool) -> Worker {

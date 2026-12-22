@@ -1,8 +1,8 @@
 //! A page to walk each journey by hand: <http://127.0.0.1:7878>
 // shortcut: every action is a GET and the whole state is one in-memory Factory; fine for one person on localhost, not for anything shared.
 
-use factory::journeys::{broken, journeys, Journey, Outside};
-use factory::{At, Buffer, Demand, Evidence, Factory, Operation, State, Station, Traveler, DONE, HOLD};
+use factory::journeys::{broken, journeys, Journey};
+use factory::{At, Evidence, Factory, Operation, State, Station, Traveler, DONE, HOLD};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -43,7 +43,7 @@ fn main() {
                     .iter()
                     .filter_map(|(k, v)| Some((k.strip_prefix("free.")?, v.parse().ok()?)))
                     .collect();
-                let got = f.pull(get("loop"), &free, &Outside);
+                let got = f.pull(get("loop"), &free);
                 Ok(if got.is_empty() {
                     "Pulled. Nothing claimed.".into()
                 } else {
@@ -187,7 +187,7 @@ fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
     }
 
     h += "<div class=\"board\">";
-    let hold = Station { name: HOLD.into(), worker: f.config.hold.worker.clone().unwrap_or_default(), ..Default::default() };
+    let hold = Station { name: HOLD.into(), worker: f.config.hold.worker.clone().unwrap_or_default() };
     let stocks = f.config.stocks.iter().map(|name| (name, "stock".to_string()));
     for (name, says) in stocks.chain(f.config.stations().chain([&hold]).map(|s| (&s.name, about(f, s)))) {
         h += &format!("<section class=\"col\"><h2>{}</h2><small>{}</small>", esc(name), esc(&says));
@@ -207,12 +207,8 @@ fn says(op: &Operation) -> String {
     if let Some(run) = &op.run {
         says += &format!(" runs {run}");
     }
-    for demand in &op.demands {
-        says += &match demand {
-            Demand::Own(name) => format!(", demands {name}"),
-            Demand::Parts(name) => format!(", demands every part's {name}"),
-            Demand::Kit(name) => format!(", demands {name} of all it needs"),
-        };
+    if let Some(name) = &op.kit {
+        says += &format!(", once all it needs is {name}");
     }
     if !op.produces.is_empty() {
         says += &format!(", produces {}", op.produces.join(" + "));
@@ -223,7 +219,7 @@ fn says(op: &Operation) -> String {
     says
 }
 
-// What a station is, in a line: its line, its worker and its room.
+// What a station is, in a line: its line and its worker.
 fn about(f: &Factory, s: &Station) -> String {
     let person = f.config.workers.iter().any(|w| w.name == s.worker && w.person);
     let mut says = match f.config.lines.iter().find(|l| l.stations.iter().any(|x| x.name == s.name)) {
@@ -232,11 +228,6 @@ fn about(f: &Factory, s: &Station) -> String {
         None => vec!["off every line".into()],
     };
     says.push(format!("{} ({})", s.worker, if person { "person" } else { "agent" }));
-    match s.buffer {
-        Buffer::Size(size) => says.push(format!("buffer {size}")),
-        Buffer::All => says.push("takes all, one run".into()),
-        Buffer::None => {}
-    }
     says.join(" · ")
 }
 

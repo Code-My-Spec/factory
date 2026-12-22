@@ -140,7 +140,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
             socket.send(Message::text(reply.to_string())).unwrap();
             if frame[3] == "send" {
                 // The order the works are to be taken in; the plant has nothing called `gone`.
-                socket.send(Message::text(json!([null, null, "plant:demo", "reorder", {"keys": ["gone", "s1", "lone"]}]).to_string())).unwrap();
+                socket.send(Message::text(json!([null, null, "plant:demo", "reorder", {"keys": ["gone", "j", "lone"]}]).to_string())).unwrap();
                 let mut kept = frame[4].clone();
                 kept["id"] = json!(format!("m-{sent}"));
                 // Pushed twice, as at a second join before it was read: it is handled once.
@@ -202,9 +202,9 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
     let _work = harness(&["work", "--url", &url, "--free", "mechanic=1"]);
 
-    // Orders are any grain: a wheel on its own, and a bike whose wheel the plant issues itself.
+    // Orders are any grain: a wheel, and a whole bike.
     until(&format!("{url}/travelers/lone"), at("packed", "waiting"));
-    until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
+    until(&format!("{url}/travelers/j"), at("packed", "waiting"));
     // It says what it holds.
     wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop" && a["makes"] == json!(["bike", "wheel"])));
     assert_eq!(asked.lock().unwrap().iter().filter(|a| a["holding"] == json!([])).count(), 1, "it asked twice before it was answered");
@@ -228,14 +228,14 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
 
     // The book puts the wheel it holds in a new order, and the plant follows with no restart.
     let position = |key: &str| get(&format!("{url}/travelers/{key}")).and_then(|t| t["traveler"]["position"].as_u64());
-    wait("s1 ahead of lone", || position("s1") < position("lone"));
+    wait("j ahead of lone", || position("j") < position("lone"));
 
-    // The book cancels the bike: the plant drops it and its wheel, and says so.
+    // The book cancels the bike: the plant drops it, and says so.
     *cancel.lock().unwrap() = true;
-    wait("j and s1 dropped", || get(&format!("{url}/travelers")).is_some_and(|all| all.as_array().unwrap().iter().all(|t| t["key"] == "lone")));
+    wait("j dropped", || get(&format!("{url}/travelers")).is_some_and(|all| all.as_array().unwrap().iter().all(|t| t["key"] == "lone")));
     // What the book says about a traveler is recorded on it, once.
     wait("lone signed for", || get(&format!("{url}/travelers/lone")).is_some_and(|t| t["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "signed_for").count() == 1));
-    wait("the drop was posted", || heard.lock().unwrap().iter().any(|e| e["event"] == "dropped" && e["key"] == "s1" && e["plant"] == "laptop"));
+    wait("the drop was posted", || heard.lock().unwrap().iter().any(|e| e["event"] == "dropped" && e["key"] == "j" && e["plant"] == "laptop"));
     let signed = get(&format!("{url}/travelers/lone")).unwrap();
     assert_eq!(signed["traveler"]["evidence"].as_array().unwrap().iter().filter(|e| e["name"] == "signed_for").count(), 1, "said twice, recorded twice");
     #[expect(clippy::let_underscore_must_use, reason = "a temporary directory left behind is harmless")]
@@ -257,14 +257,17 @@ fn a_bike_is_built_from_its_wheel_by_shell_hooks_and_survives_a_restart() {
     let serve = harness(&["serve", config_path, "--db", db, "--port", &port]);
     until(&format!("{url}/config"), |_| true);
 
-    // Only the bike is placed. A place the factory cannot make is refused with the reason.
-    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "bike", "key": "j", "station": "orders"})).unwrap();
+    // The bike cannot be started without its wheel. A place the factory cannot make is refused with the reason.
+    for (kind, key) in [("bike", "j"), ("wheel", "s1")] {
+        ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": kind, "key": key, "station": "orders"})).unwrap();
+    }
+    ureq::post(&format!("{url}/travelers/j/evidence")).send_json(json!({"evidence": [{"name": "needs", "verdict": "done", "pointer": "s1"}]})).unwrap();
     let refused = ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "poem", "key": "p", "station": "orders"}));
     assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
 
     let _work = harness(&["work", "--url", &url, "--name", "loop-a", "--free", "mechanic=1"]);
 
-    // Its wheel is issued from the parts command, made by the perform command, and waits to be boxed.
+    // The wheel goes past it, is made by the perform command, and waits to be boxed.
     let s1 = until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
     let evidence = s1["traveler"]["evidence"].as_array().unwrap();
     let said = |name: &str| evidence.iter().filter(|e| e["name"] == name).map(|e| e["verdict"].as_str().unwrap().to_string()).collect::<Vec<_>>();

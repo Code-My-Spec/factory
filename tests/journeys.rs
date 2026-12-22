@@ -25,7 +25,7 @@ fn here(station: &str, state: State) -> (String, State) {
 
 /// Pulls, expecting exactly one claim, and gives its key and run.
 fn claim(f: &mut Factory, by: &str, worker: &str) -> (String, String) {
-    let mut got = f.pull(by, &[(worker, 1)], &Outside);
+    let mut got = f.pull(by, &[(worker, 1)]);
     assert_eq!(got.len(), 1, "expected one claim for {worker}, got {got:?}");
     got.remove(0)
 }
@@ -51,15 +51,15 @@ fn journey_1_backlog_to_done() {
     assert_eq!(key, "a");
 
     say(&mut f, "a", &run, "review", DONE);
-    f.pull("loop", &[], &Outside);
+    f.pull("loop", &[]);
     assert_eq!(is(&f, "a"), here("done", State::Finished));
     // The traveler says everywhere it came to rest and every step that ended.
     let names: Vec<&str> = f.get("a").unwrap().evidence.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, [ARRIVED, ARRIVED, "work", ARRIVED, "review", ARRIVED]);
 
-    // Never over a buffer.
+    // Never more than the review line carries.
     for _ in 0..5 {
-        f.pull("loop", &[("dev", 1), ("reviewer", 1)], &Outside);
+        f.pull("loop", &[("dev", 1), ("reviewer", 1)]);
         assert!(at(&f, "review").len() <= 1);
     }
 
@@ -121,20 +121,13 @@ fn journey_3_two_loops_one_dies() {
 #[test]
 fn journey_4_two_kinds_two_routings() {
     let mut f = start(4);
-    // Sorting takes everything, as one run; the wheel goes to drawing.
-    let got = f.pull("loop", &[("planner", 2)], &Outside);
-    assert_eq!(at(&f, "sorting"), ["i1", "i2"]);
-    assert_eq!(at(&f, "drawing"), ["s1"]);
-    let run = |key: &str| got.iter().find(|(k, _)| k == key).unwrap().1.clone();
-    assert_eq!(run("i1"), run("i2"));
-    assert_ne!(run("i1"), run("s1"));
-
+    let got = f.pull("loop", &[("planner", 3)]);
+    assert_eq!((at(&f, "sorting"), at(&f, "drawing")), (vec!["i1".to_string(), "i2".into()], vec!["s1".to_string()]));
     for (key, run) in &got {
-        #[expect(clippy::let_underscore_must_use, reason = "only clears the claims; the test does not judge release here")]
-        let _ = f.release(key, run);
+        f.release(key, run).unwrap();
     }
     while !work(&mut f, "loop", &[("planner", 2), ("mechanic", 1)], &mut Outside).is_empty() {}
-    f.pull("loop", &[], &Outside);
+    f.pull("loop", &[]);
     assert_eq!(at(&f, "packed"), ["i1", "i2", "s1"]);
     let visited = |key: &str, station: &str| f.get(key).unwrap().evidence.iter().any(|e| e.station == station);
     assert!(!visited("s1", "sorting") && !visited("i1", "drawing") && visited("i1", "sorting"));
@@ -154,9 +147,9 @@ fn journey_5_stock_is_put_in_order_bugs_go_first_and_two_lines_build() {
     assert_eq!(at(&f, "backlog"), ["a", "b"]);
 
     // Two lines build, so two are built, however many devs are free. One leaves for review, and the next comes on.
-    assert!(f.pull("loop", &[("dev", 5)], &Outside).is_empty());
+    assert!(f.pull("loop", &[("dev", 5)]).is_empty());
     say(&mut f, "c", &run, "work", DONE);
-    let got = f.pull("loop", &[("dev", 5), ("reviewer", 1)], &Outside);
+    let got = f.pull("loop", &[("dev", 5), ("reviewer", 1)]);
     assert_eq!(got.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["a", "c"]);
 
     // Nothing is worked in a stock, so no routing may run a workflow there.
@@ -174,7 +167,7 @@ fn journey_5_stock_is_put_in_order_bugs_go_first_and_two_lines_build() {
 fn journey_6_the_outside_world() {
     let mut f = start(6);
     let mechanic: &[(&str, usize)] = &[("mechanic", 2)];
-    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
+    work(&mut f, "loop", &[("planner", 2)], &mut Outside);
     assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["a", "b"]);
 
     // Nothing works packed: a waits there for evidence.
@@ -184,7 +177,7 @@ fn journey_6_the_outside_world() {
 
     f.record("a", None, vec![Evidence::new("boxed", DONE).pointer("label abc123")]).unwrap();
     assert_eq!(is(&f, "a"), here("packed", State::Finished));
-    f.pull("loop", &[], &Outside);
+    f.pull("loop", &[]);
     assert_eq!(is(&f, "a"), here("shipped", State::Waiting));
 
     // Evidence that it is already further on moves it there; never back.
@@ -198,7 +191,7 @@ fn journey_6_the_outside_world() {
 #[test]
 fn journey_7_the_step_is_worked_out_from_the_evidence() {
     let mut f = start(7);
-    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
+    work(&mut f, "loop", &[("planner", 2)], &mut Outside);
     let (key, run) = claim(&mut f, "loop", "mechanic");
     assert_eq!((key.as_str(), step(&f, "a").as_str()), ("a", "cut"));
     say(&mut f, "a", &run, "cut", DONE);
@@ -230,29 +223,13 @@ fn journey_7_the_step_is_worked_out_from_the_evidence() {
     assert_eq!((arrived.verdict.as_str(), arrived.note.as_str()), (INSUFFICIENT, "missing evidence: measurements"));
 }
 
-/// The outside world, with the bike rewritten to list only these wheels.
-struct Rewritten(&'static [&'static str]);
-
-impl Hooks for Rewritten {
-    fn perform(&mut self, step: &Step, traveler: &Traveler) -> Vec<Evidence> {
-        Outside.perform(step, traveler)
-    }
-
-    fn parts(&self, traveler: &Traveler) -> Vec<(String, String)> {
-        let wheels = self.0.iter().map(|key| ("wheel".to_string(), key.to_string()));
-        if traveler.key == "j" { wheels.collect() } else { vec![] }
-    }
-}
-
 #[test]
 fn journey_8_a_bike_waits_for_its_wheels() {
     let mut f = start(8);
     let all: &[(&str, usize)] = &[("planner", 1), ("mechanic", 1)];
-    // Its parts are issued travelers the first time anyone pulls. Wheel, wheel, then bike.
-    assert_eq!(work(&mut f, "loop", all, &mut Outside), ["s1"]);
-    assert_eq!(f.get("s2").map(|t| (t.kind.as_str(), t.part_of.as_deref())), Some(("wheel", Some("j"))));
+    // The bike is first in stock, and the wheels go past it.
     while !work(&mut f, "loop", all, &mut Outside).is_empty() {}
-    f.pull("loop", &[], &Outside);
+    f.pull("loop", &[]);
     assert_eq!((at(&f, "packed"), is(&f, "j")), (vec!["s1".to_string(), "s2".into()], here("orders", State::Finished)));
 
     // Made is not enough: the bike waits until every wheel is boxed.
@@ -261,14 +238,12 @@ fn journey_8_a_bike_waits_for_its_wheels() {
     f.record("s2", None, vec![Evidence::new("boxed", DONE)]).unwrap();
     assert_eq!(work(&mut f, "loop", all, &mut Outside), ["j"]);
 
-    // The bike is rewritten without s2: s2 is an exception, once, and a new wheel is issued.
-    f.pull("loop", &[], &Rewritten(&["s1", "s3"]));
-    assert_eq!(is(&f, "s2"), here(HOLD, State::Waiting));
-    assert_eq!(f.get("s2").unwrap().evidence.last().unwrap().note, "no longer a part of j");
-    assert!(f.get("s3").is_some());
-    let records = f.get("s2").unwrap().evidence.len();
-    f.pull("loop", &[], &Rewritten(&["s1", "s3"]));
-    assert_eq!(f.get("s2").unwrap().evidence.len(), records);
+    // What it needs may be said again. One that is not in the factory is missing.
+    f.place("bike", "k", "orders").unwrap();
+    f.record("k", None, vec![Evidence::new(NEEDS, DONE).pointer("s1,s9")]).unwrap();
+    assert!(work(&mut f, "loop", all, &mut Outside).is_empty());
+    f.record("k", None, vec![Evidence::new(NEEDS, DONE).pointer("s1")]).unwrap();
+    assert_eq!(work(&mut f, "loop", all, &mut Outside), ["k"]);
 }
 
 /// An engineer's own world: its measures fail the first time, and its sorter is out.
@@ -339,7 +314,7 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     // The inspection waits on someone outside: the repair is parked at the bench, and no mechanic is given it.
     assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected), ["a"]);
     assert_eq!(is(&f, "a"), here("bench", State::Waiting));
-    assert!(f.pull("loop", &[("mechanic", 1)], &Inspected).is_empty());
+    assert!(f.pull("loop", &[("mechanic", 1)]).is_empty());
 
     // Parked, it takes no mechanic's place: the next repair comes to the bench and is worked while it waits.
     f.place("repair", "b", "sorting").unwrap();
@@ -363,61 +338,21 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
 }
 
 #[test]
-fn a_work_holds_its_line_while_it_waits_and_what_a_station_takes_as_one_run_is_one_work() {
+fn a_work_holds_its_line_while_it_waits() {
     let mut config = shop();
-    for line in &mut config.lines {
-        line.count = 1;
-    }
+    config.lines[1].count = 1;
     let mut f = Factory::new(config).unwrap();
     for key in ["a", "b"] {
-        f.place("repair", key, "orders").unwrap();
+        f.place("repair", key, "sorting").unwrap();
     }
-    // One office line sorts both, as one run.
     let all: &[(&str, usize)] = &[("planner", 5), ("mechanic", 5)];
-    assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["a", "b"]);
+    work(&mut f, "loop", all, &mut Inspected);
     // a waits at the bench on an inspector from outside. The one workshop line is its own until that is said.
     assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["a"]);
     assert!(work(&mut f, "loop", all, &mut Inspected).is_empty());
     assert_eq!(is(&f, "b"), here("sorting", State::Finished));
     f.record("a", None, vec![Evidence::new("inspect", DONE)]).unwrap();
     assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["b"]);
-}
-
-#[test]
-fn a_work_is_not_let_into_stock_until_its_kit_is_full() {
-    let mut config = jira();
-    config.stocks.insert(0, "written".into());
-    config.routings[0].operations.insert(0, op("written", None));
-    config.routings[0].operations[1].demands = vec![Demand::Kit("shipped".into())];
-    let mut f = Factory::new(config).unwrap();
-    for key in ["feudal", "iron", "loose"] {
-        f.place("ticket", key, "written").unwrap();
-    }
-    let needs = |keys: &str| vec![Evidence::new(NEEDS, DONE).pointer(keys)];
-    f.record("feudal", None, needs("iron, bronze")).unwrap();
-    f.pull("loop", &[], &Outside);
-    assert_eq!((at(&f, "written"), at(&f, "backlog")), (vec!["feudal".to_string()], vec!["iron".to_string(), "loose".into()]));
-
-    // Iron ships. Bronze is nowhere in the factory, so it is still missing, until the kit is said again without it.
-    f.record("iron", None, vec![Evidence::new("shipped", DONE)]).unwrap();
-    f.pull("loop", &[], &Outside);
-    assert_eq!(at(&f, "written"), ["feudal"]);
-    f.record("feudal", None, needs("iron")).unwrap();
-    f.pull("loop", &[], &Outside);
-    assert_eq!(at(&f, "backlog"), ["feudal", "iron", "loose"]);
-}
-
-#[test]
-fn a_station_with_a_buffer_takes_that_many_with_no_worker_free() {
-    let mut config = shop();
-    config.lines[1].stations[0].buffer = Buffer::Size(2);
-    let mut f = Factory::new(config).unwrap();
-    for key in ["a", "b", "c"] {
-        f.place("repair", key, "sorting").unwrap();
-    }
-    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
-    assert!(f.pull("loop", &[], &Outside).is_empty());
-    assert_eq!(at(&f, "bench"), ["a", "b"]);
 }
 
 #[test]

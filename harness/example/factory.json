@@ -17,15 +17,14 @@
     ]},
     {"kind": "bike", "version": 1, "operations": [
       {"at": "orders"},
-      {"at": "bench", "run": "make", "demands": [{"parts": "boxed"}], "produces": ["measurements"]},
+      {"at": "bench", "run": "make", "kit": "boxed", "produces": ["measurements"]},
       {"at": "packed", "produces": ["boxed"]}
     ]}
   ],
   "hold": {"worker": "foreman", "run": "resolve"},
   "hooks": {
     "perform": ["sh", "example/perform.sh"],
-    "check": ["sh", "example/check.sh"],
-    "parts": ["sh", "example/parts.sh"]
+    "check": ["sh", "example/check.sh"]
   },
   "events": []
 }

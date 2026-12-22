@@ -17,9 +17,9 @@ pub const HOLD: &str = "hold";
 pub const DONE: &str = "done";
 /// The evidence a traveler is given each time it comes to rest at a station.
 pub const ARRIVED: &str = "arrived";
-/// How an operation ends when its steps are done but evidence it produces is missing.
 /// The verdict of a workflow that ended because a step ran past its limit, or the same failure came three times.
 pub const STUCK: &str = "stuck";
+/// How an operation ends when its steps are done but evidence it produces is missing.
 pub const INSUFFICIENT: &str = "insufficient";
 /// The evidence that says which other travelers a workpiece cannot be started without: its kit.
 pub const NEEDS: &str = "needs";
@@ -59,56 +59,13 @@ pub struct Workflow {
     pub steps: Vec<Step>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Buffer {
-    /// Takes what its worker has free.
-    #[default]
-    None,
-    /// Holds at most this many, counting those being worked.
-    Size(usize),
-    /// Takes everything, and everything waiting is one run.
-    All,
-}
-
-// In JSON a buffer is a number, "all", or left out.
-#[cfg(feature = "json")]
-impl serde::Serialize for Buffer {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Buffer::None => s.serialize_unit(),
-            Buffer::Size(size) => s.serialize_u64(*size as u64),
-            Buffer::All => s.serialize_str("all"),
-        }
-    }
-}
-
-#[cfg(feature = "json")]
-impl<'de> serde::Deserialize<'de> for Buffer {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Buffer, D::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Json {
-            Size(usize),
-            Word(String),
-            None(()),
-        }
-        match Json::deserialize(d)? {
-            Json::Size(size) => Ok(Buffer::Size(size)),
-            Json::Word(word) if word == "all" => Ok(Buffer::All),
-            Json::None(()) => Ok(Buffer::None),
-            Json::Word(word) => Err(serde::de::Error::custom(format!("a buffer is a number or \"all\", not {word:?}"))),
-        }
-    }
-}
-
-/// Capacity only. What happens at a station, and to which kinds, is the routing's.
+/// Where a worker works. What happens there, and to which kinds, is the routing's.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Station {
     pub name: String,
     pub worker: String,
-    pub buffer: Buffer,
 }
 
 /// Stations a work goes through without being set down. A work holds its place
@@ -124,20 +81,6 @@ pub struct Line {
     pub stations: Vec<Station>,
 }
 
-/// Evidence that must exist before a traveler is taken on at an operation.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "lowercase"))]
-pub enum Demand {
-    /// On the traveler itself.
-    Own(String),
-    /// On the traveler of every part of the workpiece.
-    Parts(String),
-    /// A full kit: on every traveler its own latest `needs` evidence points at, by key, with commas between.
-    /// One not in the factory is missing. With no `needs` it has all it needs.
-    Kit(String),
-}
-
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
@@ -148,7 +91,9 @@ pub struct Operation {
     /// finished on arrival, or, where the operation produces evidence, once
     /// that evidence is recorded from outside.
     pub run: Option<String>,
-    pub demands: Vec<Demand>,
+    /// Evidence that every traveler this one needs must have before it is taken on here: a full kit. Which they are
+    /// is its own latest `needs` evidence. One not in the factory is missing.
+    pub kit: Option<String>,
     /// Evidence that must exist before the operation counts as done.
     pub produces: Vec<String>,
     /// Outcome to station. `done` with no route waits to be pulled on; any
@@ -363,9 +308,6 @@ pub struct Traveler {
     /// The step it was parked at. A line changed under it may no longer wait there.
     #[cfg_attr(feature = "json", serde(default))]
     pub waits_at: String,
-    /// The assembly whose parts last listed it.
-    #[cfg_attr(feature = "json", serde(default))]
-    pub part_of: Option<String>,
     /// What whoever ordered it said of it, in their own words. The factory keeps it and never reads it.
     #[cfg_attr(feature = "json", serde(default))]
     pub note: Option<String>,
@@ -401,8 +343,7 @@ pub enum At {
     Nothing,
 }
 
-/// The fixed points where the outside world is asked. The engine itself only
-/// asks for parts; `work` asks for the rest.
+/// The fixed points where `work` asks the outside world. The engine itself asks nothing.
 pub trait Hooks {
     /// Does the step's work, and gives the evidence it left: what it produced,
     /// and one record named for the step carrying its verdict. None named for
@@ -413,11 +354,6 @@ pub trait Hooks {
     /// so a failing verdict for the step overrules the step's own.
     fn check(&mut self, _step: &Step, _traveler: &Traveler, _left: &[Evidence]) -> Option<Evidence> {
         None
-    }
-
-    /// What the workpiece is made of: each part's kind and key.
-    fn parts(&self, _traveler: &Traveler) -> Vec<(String, String)> {
-        vec![]
     }
 }
 
@@ -484,7 +420,6 @@ impl Factory {
                     position: self.travelers.iter().map(|t| t.position).max().unwrap_or(0) + 1,
                     run: None,
                     held_from: None,
-                    part_of: None,
                     parked: false,
                     waits_at: String::new(),
                     note: None,
@@ -499,19 +434,19 @@ impl Factory {
 
     /// The one rule. Until nothing more moves, each stock takes what is
     /// finished for it, then each line, back to front, moves on what it
-    /// carries and, where it has a place, takes the finished travelers whose
-    /// routing names it next: from the stock named first, lowest position first. Then each free worker claims the lowest-position waiting
-    /// travelers at its stations. Gives each claimed key with its run.
+    /// carries and, where it has a place, takes the next finished traveler
+    /// whose kit is full: from the stock named first, lowest position first.
+    /// Then each free worker claims the lowest-position waiting travelers at
+    /// its stations. Gives each claimed key with its run.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    pub fn pull(&mut self, by: &str, free: &[(&str, usize)], hooks: &dyn Hooks) -> Vec<(String, String)> {
-        let parts = self.parts(hooks);
+    pub fn pull(&mut self, by: &str, free: &[(&str, usize)]) -> Vec<(String, String)> {
         let (stocks, lines) = (self.config.stocks.clone(), self.config.lines.clone());
         let rank = |t: &Traveler| (stocks.iter().position(|s| *s == t.station).unwrap_or(usize::MAX), t.position);
         loop {
             let mut moved = false;
             for stock in &stocks {
                 for i in 0..self.travelers.len() {
-                    if self.next(i, &parts).as_ref() == Some(stock) {
+                    if self.next(i).as_ref() == Some(stock) {
                         self.move_to(i, stock, "", "");
                         moved = true;
                     }
@@ -520,10 +455,10 @@ impl Factory {
             for line in lines.iter().rev() {
                 let on = |station: &str| line.stations.iter().position(|s| s.name == station);
                 // What the line carries goes before what would come onto it, the furthest along first.
-                let mut feed: Vec<(usize, String)> = (0..self.travelers.len()).filter_map(|i| Some((i, self.next(i, &parts)?))).filter(|(_, to)| on(to).is_some()).collect();
+                let mut feed: Vec<(usize, String)> = (0..self.travelers.len()).filter_map(|i| Some((i, self.next(i)?))).filter(|(_, to)| on(to).is_some()).collect();
                 feed.sort_by_key(|&(i, _)| (std::cmp::Reverse(on(&self.travelers[i].station)), rank(&self.travelers[i])));
                 for (i, to) in feed {
-                    if self.room(&to, free) > 0 && (on(&self.travelers[i].station).is_some() || self.admits(line, &to)) {
+                    if self.room(&to, free) > 0 && (on(&self.travelers[i].station).is_some() || line.count == 0 || self.carries(line, false) < line.count) {
                         // Why it was sent back to stock goes with it onto the line.
                         let sent = self.travelers[i].evidence.last().filter(|e| e.name == ARRIVED).cloned().unwrap_or_default();
                         self.move_to(i, &to, &sent.verdict, &sent.note);
@@ -538,24 +473,17 @@ impl Factory {
 
         let mut claimed = vec![];
         for &(worker, count) in free {
-            let mut waiting: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.claimable(i, worker, &parts)).collect();
+            let mut waiting: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.claimable(i, worker)).collect();
             waiting.sort_by_key(|&i| self.travelers[i].position);
-            let (mut left, mut batches) = (count, Vec::<(String, String)>::new());
+            let mut left = count;
             for i in waiting {
-                let station = self.travelers[i].station.clone();
-                let run = match batches.iter().find(|(s, _)| *s == station) {
-                    Some((_, run)) => run.clone(),
-                    None if left == 0 || !self.config.line(&station).is_some_and(|line| line.count == 0 || self.carries(line, true) < line.count) && station != HOLD => continue,
-                    None => {
-                        left -= 1;
-                        self.runs += 1;
-                        let run = format!("{by}#{}", self.runs);
-                        if self.config.station(&station).is_some_and(|s| s.buffer == Buffer::All) {
-                            batches.push((station, run.clone()));
-                        }
-                        run
-                    }
-                };
+                let line = self.config.line(&self.travelers[i].station);
+                if left == 0 || line.is_some_and(|line| line.count > 0 && self.carries(line, true) >= line.count) {
+                    continue;
+                }
+                left -= 1;
+                self.runs += 1;
+                let run = format!("{by}#{}", self.runs);
                 let t = &mut self.travelers[i];
                 t.state = State::Working;
                 t.run = Some(run.clone());
@@ -714,101 +642,45 @@ impl Factory {
             .ok_or(format!("{key} is not being worked by {run}"))
     }
 
-    // Asks what each assembly is made of, issues a traveler for a part the factory has none for,
-    // and sends one that is no longer a part to hold, for whoever handles exceptions.
-    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    fn parts(&mut self, hooks: &dyn Hooks) -> BTreeMap<String, Vec<String>> {
-        let mut parts = BTreeMap::new();
-        let mut i = 0;
-        while i < self.travelers.len() {
-            let t = &self.travelers[i];
-            i += 1;
-            if !self.operations(t).iter().any(|o| o.demands.iter().any(|d| matches!(d, Demand::Parts(_)))) {
-                continue;
-            }
-            let (assembly, named) = (t.key.clone(), hooks.parts(t));
-            let keys: Vec<String> = named.iter().map(|(_, key)| key.clone()).collect();
-            for (kind, key) in named {
-                let first = self.config.latest(&kind).and_then(|r| r.operations.first()).map(|o| o.at.clone());
-                if let (None, Some(station)) = (self.get(&key), first) {
-                    #[expect(clippy::let_underscore_must_use, reason = "a part place refuses (an empty key) is not issued; the assembly waits on it")]
-                    let _ = self.place(&kind, &key, &station);
-                }
-                if let Some(part) = self.get_mut(&key) {
-                    part.part_of = Some(assembly.clone());
-                }
-            }
-            for j in 0..self.travelers.len() {
-                let part = &mut self.travelers[j];
-                let dropped = part.part_of.as_ref() == Some(&assembly) && !keys.contains(&part.key);
-                if dropped && part.state != State::Working {
-                    part.part_of = None;
-                    self.move_to(j, HOLD, "removed", &format!("no longer a part of {assembly}"));
-                }
-            }
-            parts.insert(assembly, keys);
-        }
-        parts
+    // Whether everything `t` needs has what `op` asks of its kit.
+    fn ready(&self, t: &Traveler, op: &Operation) -> bool {
+        op.kit.as_ref().is_none_or(|name| t.needs().iter().all(|key| self.get(key).is_some_and(|other| other.has(name))))
     }
 
-    // Everything `t` must wait for before `op` exists: on itself and its parts.
-    fn ready(&self, t: &Traveler, op: &Operation, parts: &BTreeMap<String, Vec<String>>) -> bool {
-        let has = |key: &String, name: &str| self.get(key).is_some_and(|o| o.has(name));
-        op.demands.iter().all(|demand| match demand {
-            Demand::Own(name) => t.has(name),
-            Demand::Parts(name) => parts.get(&t.key).is_some_and(|keys| keys.iter().all(|key| has(key, name))),
-            Demand::Kit(name) => t.needs().iter().all(|key| has(&key.to_string(), name)),
-        })
-    }
-
-    // Where finished traveler `i` is to go next, once what that operation demands exists.
+    // Where finished traveler `i` is to go next, once its kit is full.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    fn next(&self, i: usize, parts: &BTreeMap<String, Vec<String>>) -> Option<String> {
+    fn next(&self, i: usize) -> Option<String> {
         let t = &self.travelers[i];
         let ops = self.operations(t);
         let next = ops.iter().position(|o| o.at == t.station).and_then(|at| ops.get(at + 1))?;
-        (t.state == State::Finished && self.ready(t, next, parts)).then(|| next.at.clone())
+        (t.state == State::Finished && self.ready(t, next)).then(|| next.at.clone())
     }
 
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    fn claimable(&self, i: usize, worker: &str, parts: &BTreeMap<String, Vec<String>>) -> bool {
+    fn claimable(&self, i: usize, worker: &str) -> bool {
         let t = &self.travelers[i];
         if t.state != State::Waiting || t.parked || self.steps(t).is_none() {
             return false;
         }
         match self.operation(t) {
-            Some(op) => self.config.station(&t.station).is_some_and(|s| s.worker == worker) && self.ready(t, op, parts),
+            Some(op) => self.config.station(&t.station).is_some_and(|s| s.worker == worker) && self.ready(t, op),
             None => t.station == HOLD && self.config.hold.worker.as_deref() == Some(worker),
         }
     }
 
-    // How many works are on `line`, or only those being worked. One at the end of its routing has left it, and what
-    // a station takes as one run is one work.
+    // How many works are on `line`, or only those being worked. One at the end of its routing has left it.
     fn carries(&self, line: &Line, worked: bool) -> usize {
         let last = |t: &Traveler| t.state == State::Finished && self.operations(t).last().is_some_and(|op| op.at == t.station);
-        let here = |s: &Station| self.travelers.iter().filter(|t| t.station == s.name && !last(t) && (!worked || t.state == State::Working)).map(|t| &t.run).collect::<Vec<_>>();
-        let count = |s: &Station| match s.buffer {
-            Buffer::All => here(s).into_iter().collect::<std::collections::BTreeSet<_>>().len(),
-            _ => here(s).len(),
-        };
-        line.stations.iter().map(count).sum()
+        let on = |t: &Traveler| line.stations.iter().any(|s| s.name == t.station) && !last(t);
+        self.travelers.iter().filter(|t| on(t) && (!worked || t.state == State::Working)).count()
     }
 
-    // Whether a work may come onto `line` at `station`: there is a free place, or a run still waiting there to join.
-    fn admits(&self, line: &Line, station: &str) -> bool {
-        let joins = self.config.station(station).is_some_and(|s| s.buffer == Buffer::All) && self.travelers.iter().any(|t| t.station == station && t.state == State::Waiting);
-        line.count == 0 || joins || self.carries(line, false) < line.count
-    }
-
+    // How many more travelers `station` takes: as many as its worker is free for, past those already waiting there.
+    // One parked waits on someone outside, not on a worker: it takes no worker's place.
     fn room(&self, station: &str, free: &[(&str, usize)]) -> usize {
         let Some(s) = self.config.station(station) else { return 0 };
-        // One parked waits on someone outside, not on a worker: it takes no worker's place.
-        let here = |waiting: bool| self.travelers.iter().filter(|t| t.station == s.name && (!waiting || (t.state == State::Waiting && !t.parked))).count();
-        match s.buffer {
-            Buffer::All => usize::MAX,
-            Buffer::Size(size) => size.saturating_sub(here(false)),
-            Buffer::None => free.iter().find(|(name, _)| *name == s.worker).map_or(0, |(_, count)| count.saturating_sub(here(true))),
-        }
+        let here = self.travelers.iter().filter(|t| t.station == s.name && t.state == State::Waiting && !t.parked).count();
+        free.iter().find(|(name, _)| *name == s.worker).map_or(0, |(_, count)| count.saturating_sub(here))
     }
 
     // How traveler `i` rests at `station`: waiting where something is still to happen, finished where nothing is.
@@ -904,7 +776,7 @@ impl Factory {
 /// step, until its run ends or a step is not yet done, which parks it until
 /// evidence comes from outside. Gives the keys worked.
 pub fn work(factory: &mut Factory, by: &str, free: &[(&str, usize)], hooks: &mut dyn Hooks) -> Vec<String> {
-    let claimed = factory.pull(by, free, &*hooks);
+    let claimed = factory.pull(by, free);
     for (key, run) in &claimed {
         while let Some(step) = factory.step(key) {
             let Some(traveler) = factory.get(key).cloned() else { break };

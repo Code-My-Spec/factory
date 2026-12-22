@@ -43,7 +43,7 @@
 //! `Bearer <token>` in `authorization`, bare in any other header.
 // shortcut: no sign-in, so it listens on this machine only; give it tokens before it listens anywhere else.
 
-use factory::{Config, Evidence, Factory, Hooks, State, Step, Traveler, DONE, HOLD};
+use factory::{Config, Evidence, Factory, State, Traveler, DONE, HOLD};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,9 +76,8 @@ struct Commands {
     /// In: step, traveler. Out: verdict, note, evidence. No verdict means not yet.
     perform: Vec<String>,
     /// In: step, traveler, evidence. Out: verdict, note. Any verdict but done overrules the step's.
+    #[serde(default)]
     check: Vec<String>,
-    /// In: traveler. Out: a list of kind and key.
-    parts: Vec<String>,
     /// In: message. Out: messages (replies), evidence (each with the `key` of a traveler).
     /// Run for a message to one of the workers a loop works as; the message is read once it has run.
     #[serde(default)]
@@ -121,7 +120,7 @@ fn signed_in_to(url: String, state_dir: &str) -> Result<(), String> {
 
 // One command is started at a time: on a Mac a pipe is made, then marked not to be inherited, and a command
 // started in between by another thread keeps this one's input open, so it never sees its input end.
-static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STARTING: Mutex<()> = Mutex::new(());
 
 // Runs a hook: `input` on its standard input, its standard output read as JSON.
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
@@ -134,8 +133,8 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
             child.env("FACTORY_SERVER", base).env("FACTORY_TOKEN", token);
         }
     }
-    let starting = STARTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut child = child
+    let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = child
         .args(args)
         // For a script that would sooner not read JSON.
         .env("FACTORY_STEP", input["step"]["name"].as_str().unwrap_or_default())
@@ -208,34 +207,6 @@ struct App {
     inbox: Vec<(Value, u64)>,
     acks: Vec<String>,
     read: HashSet<String>,
-}
-
-/// The one hook the factory itself asks: what an assembly is made of.
-struct Parts<'a>(&'a [String]);
-
-impl Hooks for Parts<'_> {
-    fn perform(&mut self, _: &Step, _: &Traveler) -> Vec<Evidence> {
-        vec![]
-    }
-
-    fn parts(&self, traveler: &Traveler) -> Vec<(String, String)> {
-        #[derive(Deserialize)]
-        struct Part {
-            kind: String,
-            key: String,
-        }
-        if self.0.is_empty() {
-            return vec![];
-        }
-        match run(self.0, &json!({ "traveler": traveler })).and_then(|out| serde_json::from_value::<Vec<Part>>(out).map_err(|e| e.to_string())) {
-            Ok(parts) => parts.into_iter().map(|p| (p.kind, p.key)).collect(),
-            // shortcut: a parts command that fails reads as "no parts", which sends the listed parts to hold; keep the last good answer if that bites.
-            Err(why) => {
-                eprintln!("parts of {}: {why}", traveler.key);
-                vec![]
-            }
-        }
-    }
 }
 
 fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> Result<(), String> {
@@ -542,7 +513,7 @@ impl App {
                 if let Some(working) = body["working"].as_array() {
                     self.release_dead(by, working);
                 }
-                let claimed = self.factory.pull(by, &free, &Parts(&self.hooks.parts));
+                let claimed = self.factory.pull(by, &free);
                 let claimed: Vec<Value> = claimed.iter().filter_map(|(key, _)| Some(self.view(self.factory.get(key)?))).collect();
                 json!(claimed)
             }
@@ -621,10 +592,10 @@ impl App {
     fn told(&mut self, asked: &Value, said: &Value) -> Result<(), String> {
         let before = self.bodies();
         let keys = |list: &Value| list.as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_string)).collect::<Vec<_>>();
-        // A cancelled order is dropped with its parts: at hold its worker would only send it back to work.
+        // A cancelled order is dropped: at hold its worker would only send it back to work.
         // Whatever its runs left on disk stays there.
         for key in keys(&said["cancelled"]) {
-            self.factory.travelers.retain(|t| t.key != key && t.part_of.as_ref() != Some(&key));
+            self.factory.travelers.retain(|t| t.key != key);
             self.db.execute("DELETE FROM orders WHERE key = ?1", [&key]).map_err(|e| e.to_string())?;
         }
         for key in keys(&asked["done"]) {
@@ -748,7 +719,7 @@ fn hands(config: &Config) -> BTreeMap<String, usize> {
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), String> {
     let config: Value = ureq::get(&format!("{url}/config")).call().map_err(|e| format!("{url}: {e}"))?.into_json().map_err(|e| e.to_string())?;
-    let hooks: Commands = serde_json::from_value(json!({ "perform": config["hooks"]["perform"], "check": config["hooks"]["check"], "parts": [], "message": config["hooks"]["message"] })).map_err(|e| e.to_string())?;
+    let hooks: Commands = serde_json::from_value(json!({ "perform": config["hooks"]["perform"], "check": config["hooks"]["check"], "message": config["hooks"]["message"] })).map_err(|e| e.to_string())?;
     if hooks.perform.is_empty() {
         return Err("the factory has no perform command, so there is nothing a loop can do".into());
     }
@@ -930,7 +901,7 @@ mod tests {
         let factory = serde_json::from_str::<Settings>(old).unwrap().factory.stocked();
         factory.validate().unwrap();
         assert_eq!(factory.stocks, ["measured"]);
-        assert_eq!(factory.station("write").unwrap().buffer, factory::Buffer::Size(20));
+        assert_eq!(factory.station("write").unwrap().worker, "writer");
         assert_eq!((factory.lines[0].name.as_str(), factory.lines[0].count, factory.lines[1].stations.len()), ("make", 0, 0));
     }
 
@@ -944,10 +915,10 @@ mod tests {
 
     #[test]
     fn a_command_sees_its_input_end_while_others_started_beside_it_still_run() {
-        let together = std::sync::Arc::new(std::sync::Barrier::new(200));
+        let together = Arc::new(std::sync::Barrier::new(200));
         let slowest = (0..200)
             .map(|n| {
-                let together = std::sync::Arc::clone(&together);
+                let together = Arc::clone(&together);
                 std::thread::spawn(move || {
                     // Half read their input to its end; half are held and read nothing.
                     let script = if n % 2 == 0 { "cat >/dev/null" } else { "sleep 5" };
