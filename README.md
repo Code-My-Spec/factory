@@ -51,7 +51,7 @@ curl -X POST localhost:7879/travelers \
   -d '{"kind": "post", "key": "why-factories-work", "station": "ideas"}'
 ```
 
-The reply says `"state": "finished"`. That is the state of the post at the `ideas` station, which has no work to do, so it moves on by itself.
+The reply says `"state": "finished"`. `ideas` is a stock: the post rests there until the writer is free.
 
 The workers' terminal prints each step as it starts and ends. To see where the post is at any time:
 
@@ -74,10 +74,11 @@ To build software with GitHub Spec Kit on the factory, see [factory-spec-kit](ht
 
 | Word | What it means |
 |---|---|
-| **Station** | A place where work stops to be worked on or to wait. Stations sit on **lines**. |
+| **Station** | A place where work is done. It takes the next piece when its worker is free. |
+| **Stock** | An ordered list of work waiting between stations. A station fed by two stocks takes from the one named first. |
 | **Worker** | Who does the work at a station, and how many pieces they can take at once. |
 | **Workflow** | The steps done at a station, in order. A failed step can send the work back to an earlier one. |
-| **Routing** | The stations one kind of work visits. Different kinds can share a line and take different routes. |
+| **Routing** | The stations one kind of work visits. Different kinds can share stations and take different routes. |
 | **Traveler** | The ticket that follows each piece of work, with a record of everything that happened to it. |
 | **Hold** | Where work goes when something happens that no route covers, so a person can look. |
 

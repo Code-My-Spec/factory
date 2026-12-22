@@ -61,20 +61,13 @@ fn main() {
                 }
             }
             "/release" => f.release(get("key"), get("run")).map(|()| format!("{} released.", get("key"))),
-            "/place" => f.place(get("kind"), get("key"), get("station")).map(|t| {
-                // After is written key:evidence, comma separated.
-                let after = get("after").split(',').filter_map(|pair| pair.trim().split_once(':'));
-                t.after.extend(after.map(|(key, name)| (key.to_string(), name.to_string())));
-                format!("{} placed at {}.", t.key, t.station)
-            }),
+            "/place" => f.place(get("kind"), get("key"), get("station")).map(|t| format!("{} placed at {}.", t.key, t.station)),
             "/top" => {
-                f.reorder(get("station"), &[get("key")]);
-                Ok(format!("{} moved to the top of {}.", get("key"), get("station")))
+                let mut keys: Vec<String> = f.travelers.iter().map(|t| t.key.clone()).collect();
+                keys.sort_by_key(|key| (key != get("key"), f.get(key).map(|t| t.position)));
+                f.reorder(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+                Ok(format!("{} moved to the top.", get("key")))
             }
-            "/pullin" => f.pull_in(get("key"), get("on") == "1").map(|()| match get("on") {
-                "1" => format!("{} pulled in.", get("key")),
-                _ => format!("{} set aside.", get("key")),
-            }),
             _ => {
                 send(&stream, "404 Not Found", "", "Not found");
                 continue;
@@ -149,7 +142,7 @@ button { font: inherit; cursor: pointer; }
 ol { margin: .3rem 0; padding-left: 1.3rem; }
 </style></head><body>"#;
 
-#[expect(clippy::indexing_slicing, reason = "n is clamped to the journeys, and every journey's factory has a line with a station")]
+#[expect(clippy::indexing_slicing, reason = "n is clamped to the journeys, and every journey's factory has a stock")]
 fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
     let j = &all[n];
     let mut h = String::from(HEAD);
@@ -182,9 +175,8 @@ fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
             &[],
             &format!(
                 "<label>Kind <input name=\"kind\"></label><label>Key <input name=\"key\"></label>\
-                 <label>Station <input name=\"station\" value=\"{}\"></label>\
-                 <label>After <input name=\"after\" placeholder=\"key:evidence\"></label><button>Place</button>",
-                esc(&f.config.lines[0].stations[0].name)
+                 <label>Station <input name=\"station\" value=\"{}\"></label><button>Place</button>",
+                esc(&f.config.stocks[0])
             )
         )
     );
@@ -195,13 +187,14 @@ fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
     }
 
     h += "<div class=\"board\">";
-    let hold = Station { name: HOLD.into(), worker: f.config.hold.worker.clone(), ..Default::default() };
-    for s in f.config.stations().into_iter().chain([&hold]) {
-        h += &format!("<section class=\"col\"><h2>{}</h2><small>{}</small>", esc(&s.name), esc(&about(f, s)));
-        let mut here: Vec<&Traveler> = f.travelers.iter().filter(|t| t.station == s.name).collect();
+    let hold = Station { name: HOLD.into(), worker: f.config.hold.worker.clone().unwrap_or_default(), ..Default::default() };
+    let stocks = f.config.stocks.iter().map(|name| (name, "stock".to_string()));
+    for (name, says) in stocks.chain(f.config.stations.iter().chain([&hold]).map(|s| (&s.name, about(f, s)))) {
+        h += &format!("<section class=\"col\"><h2>{}</h2><small>{}</small>", esc(name), esc(&says));
+        let mut here: Vec<&Traveler> = f.travelers.iter().filter(|t| t.station == *name).collect();
         here.sort_by_key(|t| t.position);
         for t in here {
-            h += &card(f, s, t);
+            h += &card(f, t);
         }
         h += "</section>";
     }
@@ -229,28 +222,19 @@ fn says(op: &Operation) -> String {
     says
 }
 
-// What a station is, in a line: its line, its worker, its room, its gate.
+// What a station is, in a line: its worker and its room.
 fn about(f: &Factory, s: &Station) -> String {
-    let mut says = match f.config.lines.iter().find(|l| l.stations.iter().any(|x| x.name == s.name)) {
-        Some(line) => vec![format!("{} line", line.name)],
-        None => vec!["off every line".into()],
-    };
-    if let Some(name) = &s.worker {
-        let person = f.config.workers.iter().any(|w| &w.name == name && w.person);
-        says.push(format!("{name} ({})", if person { "person" } else { "agent" }));
-    }
+    let person = f.config.workers.iter().any(|w| w.name == s.worker && w.person);
+    let mut says = vec![format!("{} ({})", s.worker, if person { "person" } else { "agent" })];
     match s.buffer {
         Buffer::Size(size) => says.push(format!("buffer {size}")),
         Buffer::All => says.push("takes all, one run".into()),
         Buffer::None => {}
     }
-    if s.manual {
-        says.push("manual gate".into());
-    }
     says.join(" · ")
 }
 
-fn card(f: &Factory, s: &Station, t: &Traveler) -> String {
+fn card(f: &Factory, t: &Traveler) -> String {
     let state = format!("{:?}", t.state).to_lowercase();
     let mut h = format!(
         "<div class=\"card {state}\"><div><b>{}</b> <small>{} v{} · #{} · {state}</small></div>",
@@ -271,13 +255,6 @@ fn card(f: &Factory, s: &Station, t: &Traveler) -> String {
     let missing = f.missing(t);
     if !missing.is_empty() {
         notes.push(format!("missing {}", missing.join(", ")));
-    }
-    if !t.after.is_empty() {
-        let after: Vec<String> = t.after.iter().map(|(key, name)| format!("{key}'s {name}")).collect();
-        notes.push(format!("after {}", after.join(", ")));
-    }
-    if t.pulled_in {
-        notes.push("pulled in".into());
     }
     if !notes.is_empty() {
         h += &format!("<small>{}</small>", esc(&notes.join(" · ")));
@@ -308,10 +285,8 @@ fn card(f: &Factory, s: &Station, t: &Traveler) -> String {
         (None, Some(from)) => {
             h += &form("/place", &[key, ("kind", &t.kind), ("station", from)], &format!("<button>Return to {}</button>", esc(from)));
         }
-        (None, None) => h += &form("/top", &[key, ("station", &s.name)], "<button>To top</button>"),
+        (None, None) => h += &form("/top", &[key], "<button>To top</button>"),
     }
-    let (on, label) = if t.pulled_in { ("0", "Set aside") } else { ("1", "Pull in") };
-    h += &form("/pullin", &[key, ("on", on)], &format!("<button>{label}</button>"));
     h += "</div>";
 
     h += &format!("<details><summary>Traveler ({})</summary><ol>", t.evidence.len());

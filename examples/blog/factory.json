@@ -1,11 +1,8 @@
 {
-  "lines": [
-    {"name": "blog", "stations": [
-      {"name": "ideas"},
-      {"name": "write", "worker": "writer"},
-      {"name": "approve", "worker": "editor"},
-      {"name": "ready"}
-    ]}
+  "stocks": ["ideas", "ready"],
+  "stations": [
+    {"name": "write", "worker": "writer"},
+    {"name": "approve", "worker": "editor"}
   ],
   "workers": [{"name": "writer"}, {"name": "editor"}],
   "workflows": [

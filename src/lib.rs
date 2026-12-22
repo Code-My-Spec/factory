@@ -1,5 +1,5 @@
 //! A software factory, modelled on a shop floor: a workpiece follows a routing
-//! through lines and stations and carries a traveler.
+//! through stations, resting in stock between them, and carries a traveler.
 //!
 //! The workpiece itself (the ticket, the wheel, the post) lives outside. The
 //! traveler is the one thing kept: where the workpiece is, which run holds it,
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 pub mod journeys;
 
-/// The station every factory has, off every line, for exceptions.
+/// The station every factory has, off every routing, for exceptions.
 pub const HOLD: &str = "hold";
 /// The verdict that moves work on.
 pub const DONE: &str = "done";
@@ -59,7 +59,7 @@ pub struct Workflow {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Buffer {
-    /// A worked station takes what its worker has free; any other takes everything.
+    /// Takes what its worker has free.
     #[default]
     None,
     /// Holds at most this many, counting those being worked.
@@ -105,18 +105,8 @@ impl<'de> serde::Deserialize<'de> for Buffer {
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Station {
     pub name: String,
-    pub worker: Option<String>,
+    pub worker: String,
     pub buffer: Buffer,
-    /// Only a traveler someone pulled in may enter.
-    pub manual: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(default))]
-pub struct Line {
-    pub name: String,
-    pub stations: Vec<Station>,
 }
 
 /// Evidence that must exist before a traveler is taken on at an operation.
@@ -134,7 +124,7 @@ pub enum Demand {
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Operation {
-    /// The station, on any line.
+    /// The station, or the stock.
     pub at: String,
     /// The workflow run there. With none nothing is worked: the traveler is
     /// finished on arrival, or, where the operation produces evidence, once
@@ -171,7 +161,10 @@ pub struct Hold {
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Config {
-    pub lines: Vec<Line>,
+    /// Where finished work rests until a station has room for it, in the
+    /// factory's order. A station two stocks feed takes from the one named first.
+    pub stocks: Vec<String>,
+    pub stations: Vec<Station>,
     pub workers: Vec<Worker>,
     pub workflows: Vec<Workflow>,
     pub routings: Vec<Routing>,
@@ -181,18 +174,18 @@ pub struct Config {
 impl Config {
     /// Refuses a configuration that names something it does not have, saying where.
     pub fn validate(&self) -> Result<(), String> {
-        let stations = self.stations();
         let worker = |name: &String| self.workers.iter().any(|w| &w.name == name);
-        for (i, s) in stations.iter().enumerate() {
-            if s.name == HOLD {
+        let names: Vec<&String> = self.stocks.iter().chain(self.stations.iter().map(|s| &s.name)).collect();
+        for (i, name) in names.iter().enumerate() {
+            if *name == HOLD {
                 return Err("station hold: every factory has its own hold".into());
             }
-            if stations.iter().take(i).any(|o| o.name == s.name) {
-                return Err(format!("station {}: named twice", s.name));
+            if names.iter().take(i).any(|o| o == name) {
+                return Err(format!("station {name}: named twice"));
             }
-            if let Some(w) = s.worker.as_ref().filter(|w| !worker(w)) {
-                return Err(format!("station {}: its worker {w} is not a worker of the factory", s.name));
-            }
+        }
+        if let Some(s) = self.stations.iter().find(|s| !worker(&s.worker)) {
+            return Err(format!("station {}: its worker {:?} is not a worker of the factory", s.name, s.worker));
         }
         for w in &self.workflows {
             let at = format!("workflow {}", w.name);
@@ -214,9 +207,9 @@ impl Config {
                 return Err(format!("{at}: defined twice"));
             }
             for (j, op) in r.operations.iter().enumerate() {
-                let Some(station) = self.station(&op.at) else {
-                    return Err(format!("{at}: an operation is at {}, which is not a station", op.at));
-                };
+                if !self.has(&op.at) {
+                    return Err(format!("{at}: an operation is at {}, which is not a station or a stock", op.at));
+                }
                 if r.operations.iter().take(j).any(|o| o.at == op.at) {
                     return Err(format!("{at}: visits {} twice", op.at));
                 }
@@ -224,13 +217,13 @@ impl Config {
                     Some(run) if self.workflow(run).is_none() => {
                         return Err(format!("{at}: runs {run} at {}, which is not a workflow", op.at));
                     }
-                    Some(run) if station.worker.is_none() => {
-                        return Err(format!("{at}: runs {run} at {}, which has no worker", op.at));
+                    Some(run) if self.station(&op.at).is_none() => {
+                        return Err(format!("{at}: runs {run} at {}, which is a stock: nothing is worked there", op.at));
                     }
                     _ => {}
                 }
-                if let Some((outcome, to)) = op.on.iter().find(|(_, to)| *to != HOLD && self.station(to).is_none()) {
-                    return Err(format!("{at}: at {} it sends {outcome} to {to}, which is not a station", op.at));
+                if let Some((outcome, to)) = op.on.iter().find(|(_, to)| *to != HOLD && !self.has(to)) {
+                    return Err(format!("{at}: at {} it sends {outcome} to {to}, which is not a station or a stock", op.at));
                 }
             }
         }
@@ -243,13 +236,13 @@ impl Config {
         Ok(())
     }
 
-    /// Every station, line after line.
-    pub fn stations(&self) -> Vec<&Station> {
-        self.lines.iter().flat_map(|l| &l.stations).collect()
+    pub fn station(&self, name: &str) -> Option<&Station> {
+        self.stations.iter().find(|s| s.name == name)
     }
 
-    pub fn station(&self, name: &str) -> Option<&Station> {
-        self.lines.iter().flat_map(|l| &l.stations).find(|s| s.name == name)
+    // Whether `name` is somewhere a traveler can be sent: a station or a stock.
+    fn has(&self, name: &str) -> bool {
+        self.station(name).is_some() || self.stocks.iter().any(|s| s == name)
     }
 
     pub fn workflow(&self, name: &str) -> Option<&Workflow> {
@@ -326,7 +319,6 @@ pub struct Traveler {
     pub position: usize,
     pub run: Option<String>,
     pub held_from: Option<String>,
-    pub pulled_in: bool,
     /// Its step waits on someone outside: no worker claims it until evidence is recorded on it.
     #[cfg_attr(feature = "json", serde(default))]
     pub parked: bool,
@@ -339,9 +331,6 @@ pub struct Traveler {
     /// What whoever ordered it said of it, in their own words. The factory keeps it and never reads it.
     #[cfg_attr(feature = "json", serde(default))]
     pub note: Option<String>,
-    /// Evidence on other travelers that must exist before this one moves on:
-    /// each a traveler's key and the evidence's name.
-    pub after: Vec<(String, String)>,
     pub evidence: Vec<Evidence>,
 }
 
@@ -427,8 +416,8 @@ impl Factory {
     /// of the order. The only call that names a station.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn place(&mut self, kind: &str, key: &str, station: &str) -> Result<&mut Traveler, String> {
-        if station != HOLD && self.config.station(station).is_none() {
-            return Err(format!("{station} is not a station of the factory"));
+        if station != HOLD && !self.config.has(station) {
+            return Err(format!("{station} is not a station or a stock of the factory"));
         }
         let i = match self.travelers.iter().position(|t| t.key == key) {
             Some(i) => i,
@@ -444,12 +433,10 @@ impl Factory {
                     position: self.travelers.iter().map(|t| t.position).max().unwrap_or(0) + 1,
                     run: None,
                     held_from: None,
-                    pulled_in: false,
                     part_of: None,
                     parked: false,
                     waits_at: String::new(),
                     note: None,
-                    after: vec![],
                     evidence: vec![],
                 });
                 self.travelers.len() - 1
@@ -459,19 +446,22 @@ impl Factory {
         Ok(&mut self.travelers[i])
     }
 
-    /// The one rule. Back to front, until nothing more moves, each station
-    /// with room takes the lowest-position finished travelers whose routing
-    /// names it next. Then each free worker claims the lowest-position waiting
+    /// The one rule. Until nothing more moves, each stock takes what is
+    /// finished for it, then each station with room, back to front, takes the
+    /// finished travelers whose routing names it next: from the stock named
+    /// first, lowest position first. Then each free worker claims the lowest-position waiting
     /// travelers at its stations. Gives each claimed key with its run.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn pull(&mut self, by: &str, free: &[(&str, usize)], hooks: &dyn Hooks) -> Vec<(String, String)> {
         let parts = self.parts(hooks);
-        let stations: Vec<String> = self.config.stations().iter().map(|s| s.name.clone()).collect();
+        let places: Vec<String> = self.config.stocks.iter().chain(self.config.stations.iter().rev().map(|s| &s.name)).cloned().collect();
+        let stocks = self.config.stocks.clone();
+        let rank = |t: &Traveler| (stocks.iter().position(|s| *s == t.station).unwrap_or(usize::MAX), t.position);
         loop {
             let mut moved = false;
-            for station in stations.iter().rev() {
+            for station in &places {
                 let mut feed: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.feeds(i, station, &parts)).collect();
-                feed.sort_by_key(|&i| self.travelers[i].position);
+                feed.sort_by_key(|&i| rank(&self.travelers[i]));
                 for i in feed.into_iter().take(self.room(station, free)) {
                     self.move_to(i, station, "", "");
                     moved = true;
@@ -561,29 +551,16 @@ impl Factory {
         Ok(())
     }
 
-    /// The travelers at `station` named in `keys` come first, in that order;
-    /// the rest keep theirs. The station's own positions are dealt out again,
-    /// so nothing passes a traveler at another station.
+    /// Puts the travelers named in `keys` in that order among themselves: they
+    /// share out the positions they already hold, so no other traveler's changes.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    pub fn reorder(&mut self, station: &str, keys: &[&str]) {
-        let mut here: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.travelers[i].station == station).collect();
-        here.sort_by_key(|&i| self.travelers[i].position);
-        let positions: Vec<usize> = here.iter().map(|&i| self.travelers[i].position).collect();
-        here.sort_by_key(|&i| keys.iter().position(|k| *k == self.travelers[i].key).unwrap_or(usize::MAX));
-        for (i, position) in here.into_iter().zip(positions) {
+    pub fn reorder(&mut self, keys: &[&str]) {
+        let mut named: Vec<usize> = (0..self.travelers.len()).filter(|&i| keys.contains(&self.travelers[i].key.as_str())).collect();
+        let mut positions: Vec<usize> = named.iter().map(|&i| self.travelers[i].position).collect();
+        positions.sort_unstable();
+        named.sort_by_key(|&i| keys.iter().position(|k| *k == self.travelers[i].key));
+        for (i, position) in named.into_iter().zip(positions) {
             self.travelers[i].position = position;
-        }
-    }
-
-    /// Pulls `key` in, so a manual station lets it enter, or sets it aside again.
-    pub fn pull_in(&mut self, key: &str, on: bool) -> Result<(), String> {
-        match self.travelers.iter_mut().find(|t| t.key == key) {
-            None => Err(format!("nothing named {key} is on the line")),
-            Some(t) if t.state == State::Working && !on => Err(format!("{key} is being worked; stop its run instead")),
-            Some(t) => {
-                t.pulled_in = on;
-                Ok(())
-            }
         }
     }
 
@@ -708,15 +685,13 @@ impl Factory {
         parts
     }
 
-    // Everything `t` must wait for before `op` exists: on itself, its parts, and the travelers it is after.
+    // Everything `t` must wait for before `op` exists: on itself and its parts.
     fn ready(&self, t: &Traveler, op: &Operation, parts: &BTreeMap<String, Vec<String>>) -> bool {
         let has = |key: &String, name: &str| self.get(key).is_some_and(|o| o.has(name));
-        // A traveler it is after that is not on the line at all is not waited for.
-        t.after.iter().all(|(key, name)| self.get(key).is_none() || has(key, name))
-            && op.demands.iter().all(|demand| match demand {
-                Demand::Own(name) => t.has(name),
-                Demand::Parts(name) => parts.get(&t.key).is_some_and(|keys| keys.iter().all(|key| has(key, name))),
-            })
+        op.demands.iter().all(|demand| match demand {
+            Demand::Own(name) => t.has(name),
+            Demand::Parts(name) => parts.get(&t.key).is_some_and(|keys| keys.iter().all(|key| has(key, name))),
+        })
     }
 
     // Whether traveler `i` is `station`'s to take: finished, with `station` the next operation of its routing.
@@ -725,9 +700,7 @@ impl Factory {
         let t = &self.travelers[i];
         let ops = self.operations(t);
         let next = ops.iter().position(|o| o.at == t.station).and_then(|at| ops.get(at + 1));
-        t.state == State::Finished
-            && next.is_some_and(|op| op.at == station && self.ready(t, op, parts))
-            && (t.pulled_in || !self.config.station(station).is_some_and(|s| s.manual))
+        t.state == State::Finished && next.is_some_and(|op| op.at == station && self.ready(t, op, parts))
     }
 
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
@@ -737,21 +710,20 @@ impl Factory {
             return false;
         }
         match self.operation(t) {
-            Some(op) => self.config.station(&t.station).is_some_and(|s| s.worker.as_deref() == Some(worker)) && self.ready(t, op, parts),
+            Some(op) => self.config.station(&t.station).is_some_and(|s| s.worker == worker) && self.ready(t, op, parts),
             None => t.station == HOLD && self.config.hold.worker.as_deref() == Some(worker),
         }
     }
 
     fn room(&self, station: &str, free: &[(&str, usize)]) -> usize {
-        let Some(s) = self.config.station(station) else { return 0 };
+        // A stock takes whatever is finished for it.
+        let Some(s) = self.config.station(station) else { return usize::MAX };
         // One parked waits on someone outside, not on a worker: it takes no worker's place.
         let here = |waiting: bool| self.travelers.iter().filter(|t| t.station == s.name && (!waiting || (t.state == State::Waiting && !t.parked))).count();
-        match (s.buffer, &s.worker) {
-            (Buffer::All, _) | (Buffer::None, None) => usize::MAX,
-            (Buffer::Size(size), _) => size.saturating_sub(here(false)),
-            (Buffer::None, Some(worker)) => {
-                free.iter().find(|(name, _)| name == worker).map_or(0, |(_, count)| count.saturating_sub(here(true)))
-            }
+        match s.buffer {
+            Buffer::All => usize::MAX,
+            Buffer::Size(size) => size.saturating_sub(here(false)),
+            Buffer::None => free.iter().find(|(name, _)| *name == s.worker).map_or(0, |(_, count)| count.saturating_sub(here(true))),
         }
     }
 

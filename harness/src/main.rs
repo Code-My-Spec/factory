@@ -2,7 +2,7 @@
 //! time, answers the network and runs the hooks as commands.
 //!
 //!   harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60]
-//!                 [--name plant] [--orders <ws url> --topic <topic>] [--open 2]
+//!                 [--name plant] [--orders <ws url> --topic <topic>]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
 //!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] --free mechanic=2 ...
@@ -13,14 +13,15 @@
 //! A project may be built in several places at once. Each is a plant, with its
 //! own line and its own name. With `--orders` a plant joins a Phoenix channel
 //! (`--topic`) on the server that keeps the order book, so that no two plants
-//! take the same order; it keeps at most `--open` orders unfinished. Its port
-//! is written to `<db>.port`.
+//! take the same order. It takes every order it can make: what is worked is
+//! limited by the free workers, and the rest waits in stock. Its port is
+//! written to `<db>.port`.
 //!
 //! On the channel the plant pushes `take` with what it holds, what it has
-//! finished and whether it wants another order, each time any of those change;
+//! finished and that it wants another order, each time any of those change;
 //! the reply is `{order, cancelled}`. It pushes `event` for every change to a
 //! traveler. The server pushes `order` when there is something to take and
-//! `cancelled` with `keys`, and `evidence` with a `key` and what someone outside said of that traveler.
+//! `cancelled` with `keys`, `reorder` with `keys` for the order they are to be worked in, and `evidence` with a `key` and what someone outside said of that traveler.
 //!
 //! An order is a `kind`, a `key` and, where whoever ordered it said something, a `note`, kept on the traveler.
 //! Each `take` says what the plant `makes`: the kinds its routings name.
@@ -64,6 +65,19 @@ struct Settings {
     events: Vec<String>,
 }
 
+/// Reads the config file. One written when stations sat on `lines` still opens: a station with no worker
+/// there is a stock.
+fn settings(text: &str) -> Result<Settings, serde_json::Error> {
+    let mut config: Value = serde_json::from_str(text)?;
+    if let Some(Value::Array(lines)) = config.as_object_mut().and_then(|c| c.remove("lines")) {
+        let stations = lines.into_iter().flat_map(|mut line| line["stations"].as_array_mut().map(std::mem::take).unwrap_or_default());
+        let (worked, stocks): (Vec<Value>, Vec<Value>) = stations.partition(|s| s["worker"].is_string());
+        config["stations"] = json!(worked);
+        config["stocks"] = stocks.iter().map(|s| s["name"].clone()).collect();
+    }
+    serde_json::from_value(config)
+}
+
 /// One command a hook: JSON on its standard input, JSON on its standard output.
 /// Each also gets `FACTORY_STEP`, `FACTORY_KIND` and `FACTORY_KEY` in its environment, and a signed-in
 /// plant's get `FACTORY_SERVER` and `FACTORY_TOKEN`, to call the server as the plant.
@@ -96,7 +110,7 @@ fn main() {
             let signed_in = if server.is_empty() { Ok(()) } else { signed_in_to(server, &state_dir) };
             signed_in.and_then(|()| work(&flag("--url", "http://127.0.0.1:7879"), &flag("--name", "loop"), &free))
         }
-        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--open 2] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ...".into()),
+        _ => Err("usage: harness serve <config.json> [--db factory.db] [--port 7879] [--timeout 60] [--name plant]\n                     [--orders <ws url> --topic <topic>] [--state-dir ~/.factory] [--auth-header authorization]\n       harness sign-in <url> [--state-dir ~/.factory]\n       harness work [--url http://127.0.0.1:7879] [--name loop] [--server <url>] [--state-dir ~/.factory] --free <worker>=<n> ...".into()),
     };
     if let Err(why) = done {
         eprintln!("{why}");
@@ -240,10 +254,9 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
     if !orders.is_empty() {
         signed_in_to(orders.clone(), state_dir)?;
     }
-    let open: usize = flag("--open", "2").parse().map_err(|e| format!("--open is a number of orders: {e}"))?;
     let timeout: u64 = flag("--timeout", "60").parse().map_err(|e| format!("--timeout is a number of seconds: {e}"))?;
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
-    let settings: Settings = serde_json::from_str(&text).map_err(|e| format!("{config}: {e}"))?;
+    let settings = settings(&text).map_err(|e| format!("{config}: {e}"))?;
 
     let db = rusqlite::Connection::open(db_path).map_err(|e| format!("{db_path}: {e}"))?;
     // orders: the travelers this plant took from the order book, until the book knows they are finished.
@@ -296,7 +309,7 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
                 let started = std::time::Instant::now();
                 // The token is read at every dial, so one refreshed or signed in since is used.
                 let auth = sign_in::token(&orders, &state_dir).map(|token| (header.as_str(), token));
-                let Err(why) = channel(&app, &orders, auth, &topic, open, &changes);
+                let Err(why) = channel(&app, &orders, auth, &topic, &changes);
                 eprintln!("orders: {why}");
                 // A channel that held for a while starts its waits over.
                 wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
@@ -313,7 +326,7 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
 
 // One life of the channel to the order book. It only ever ends in an error; the caller dials again.
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key or position give Null when absent, never panic")]
-fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &str, open: usize, changes: &mpsc::Receiver<Value>) -> Result<Infallible, String> {
+fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &str, changes: &mpsc::Receiver<Value>) -> Result<Infallible, String> {
     use tungstenite::{client::IntoClientRequest, http::header::HeaderName, stream::MaybeTlsStream, Message};
     let mut request = url.into_client_request().map_err(|e| format!("{url}: {e}"))?;
     if let Some((header, token)) = auth {
@@ -383,6 +396,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                     }
                     "order" => (asked, ask) = (None, true),
                     "cancelled" => lock().told(&json!({}), &json!({ "cancelled": payload["keys"] }))?,
+                    "reorder" => lock().reorder(&payload["keys"])?,
                     "evidence" => lock().heard(payload)?,
                     "message" => lock().received(payload),
                     "phx_error" | "phx_close" => return Err(format!("the server closed {topic}")),
@@ -417,7 +431,7 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
         if joined && ask && awaiting.is_empty() {
             ask = false;
             // Said only when it is news: what it holds, what is finished, whether it wants another.
-            let asking = lock().asking(open)?;
+            let asking = lock().asking()?;
             if asked.as_ref() != Some(&asking) {
                 awaiting.insert(push(&mut socket, topic, "take", asking.clone())?, asking.clone());
                 asked = Some(asking);
@@ -527,9 +541,6 @@ impl App {
                 if let Some(note) = body["note"].as_str() {
                     traveler.note = Some(note.to_string());
                 }
-                if !body["after"].is_null() {
-                    traveler.after = serde_json::from_value(body["after"].clone()).map_err(|e| format!("after: {e}"))?;
-                }
                 json!(self.factory.get(key))
             }
             ("POST", ["pull"]) => {
@@ -559,13 +570,8 @@ impl App {
                 }
                 json!(self.factory.get(key))
             }
-            ("POST", ["travelers", key, "pull_in"]) => {
-                self.factory.pull_in(key, body["on"].as_bool().unwrap_or(true))?;
-                json!(self.factory.get(key))
-            }
-            ("POST", ["stations", station, "order"]) => {
-                let keys: Vec<String> = serde_json::from_value(body["keys"].clone()).map_err(|e| format!("keys: {e}"))?;
-                self.factory.reorder(station, &keys.iter().map(String::as_str).collect::<Vec<_>>());
+            ("POST", ["order"]) => {
+                self.reorder(&body["keys"])?;
                 json!({})
             }
             _ => return Ok(None),
@@ -595,7 +601,7 @@ impl App {
 
     /// What the plant says to the order book: the orders it holds, those it has
     /// finished, and whether it wants another.
-    fn asking(&self, open: usize) -> Result<Value, String> {
+    fn asking(&self) -> Result<Value, String> {
         let mut rows = self.db.prepare("SELECT key FROM orders ORDER BY key").map_err(|e| e.to_string())?;
         let keys = rows.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
         let keys: Vec<String> = keys.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
@@ -609,9 +615,15 @@ impl App {
         let (done, holding): (Vec<String>, Vec<String>) = keys.into_iter().partition(finished);
         // What this plant's line makes, so the book gives it nothing else.
         let makes: std::collections::BTreeSet<&str> = self.factory.config.routings.iter().map(|r| r.kind.as_str()).collect();
-        // One parked, its step waiting on someone outside, is held but takes none of the open places.
-        let busy = holding.iter().filter(|key| self.factory.waits(key).is_none()).count();
-        Ok(json!({ "plant": self.name, "want": busy < open, "holding": holding, "done": done, "makes": makes }))
+        Ok(json!({ "plant": self.name, "want": true, "holding": holding, "done": done, "makes": makes }))
+    }
+
+    /// The order works are to be taken in, first to last: `keys` the plant does not have are passed over.
+    fn reorder(&mut self, keys: &Value) -> Result<(), String> {
+        let keys: Vec<String> = serde_json::from_value(keys.clone()).map_err(|e| format!("keys: {e}"))?;
+        let before = self.bodies();
+        self.factory.reorder(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        self.keep(&before)
     }
 
     /// What the order book said back: an order to take, and orders that are no longer this plant's.
@@ -762,7 +774,7 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
                     let station = claim["traveler"]["station"].as_str().unwrap_or_default();
                     let worker = match station {
                         HOLD => config["factory"]["hold"]["worker"].as_str(),
-                        _ => config["factory"]["lines"].as_array().into_iter().flatten().flat_map(|l| l["stations"].as_array().into_iter().flatten()).find(|s| s["name"] == station).and_then(|s| s["worker"].as_str()),
+                        _ => config["factory"]["stations"].as_array().into_iter().flatten().find(|s| s["name"] == station).and_then(|s| s["worker"].as_str()),
                     }
                     .unwrap_or_default()
                     .to_string();
@@ -911,6 +923,16 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         // No deadline, no stop.
         assert_eq!(run(&["true".to_string()], &json!({ "step": { "name": "quick" } })).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn a_config_written_with_lines_still_opens_and_its_stations_with_no_worker_are_stock() {
+        let old = r#"{"lines": [{"name": "make", "stations": [{"name": "write", "worker": "writer", "buffer": 20}]},
+            {"name": "after", "stations": [{"name": "measured"}]}], "workers": [{"name": "writer"}]}"#;
+        let factory = settings(old).unwrap().factory;
+        factory.validate().unwrap();
+        assert_eq!(factory.stocks, ["measured"]);
+        assert_eq!(factory.station("write").unwrap().buffer, factory::Buffer::Size(20));
     }
 
     #[test]

@@ -41,10 +41,9 @@ fn step(f: &Factory, key: &str) -> String {
 #[test]
 fn journey_1_backlog_to_done() {
     let mut f = start(1);
-    // One pull settles the line: one free slot pulls through every station behind it.
     let (key, run) = claim(&mut f, "loop", "dev");
     assert_eq!(key, "a");
-    assert_eq!((at(&f, "todo"), at(&f, "backlog")), (vec!["b".to_string(), "c".into()], vec!["d".to_string()]));
+    assert_eq!(at(&f, "backlog"), ["b", "c", "d"]);
 
     say(&mut f, "a", &run, "work", DONE);
     assert_eq!(is(&f, "a"), here("doing", State::Finished));
@@ -56,12 +55,12 @@ fn journey_1_backlog_to_done() {
     assert_eq!(is(&f, "a"), here("done", State::Finished));
     // The traveler says everywhere it came to rest and every step that ended.
     let names: Vec<&str> = f.get("a").unwrap().evidence.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, [ARRIVED, ARRIVED, ARRIVED, "work", ARRIVED, "review", ARRIVED]);
+    assert_eq!(names, [ARRIVED, ARRIVED, "work", ARRIVED, "review", ARRIVED]);
 
     // Never over a buffer.
     for _ in 0..5 {
         f.pull("loop", &[("dev", 1), ("reviewer", 1)], &Outside);
-        assert!(at(&f, "todo").len() <= 2 && at(&f, "review").len() <= 1);
+        assert!(at(&f, "review").len() <= 1);
     }
 
     let refused = Factory::new(broken()).err().unwrap();
@@ -142,21 +141,21 @@ fn journey_4_two_kinds_two_routings() {
 }
 
 #[test]
-fn journey_5_a_person_runs_the_board() {
+fn journey_5_stock_is_put_in_order_and_bugs_go_first() {
     let mut f = start(5);
-    // The gate on todo lets nothing in that nobody pulled in.
-    assert!(f.pull("loop", &[("dev", 1)], &Outside).is_empty());
-    assert!(at(&f, "todo").is_empty());
-
-    f.reorder("backlog", &["c"]);
+    f.reorder(&["c", "nobody", "a", "b"]);
     assert_eq!(at(&f, "backlog"), ["c", "a", "b"]);
-    f.pull_in("c", true).unwrap();
-    f.pull_in("b", true).unwrap();
     assert_eq!(claim(&mut f, "loop", "dev").0, "c");
-    assert_eq!((at(&f, "todo"), at(&f, "backlog")), (vec!["b".to_string()], vec!["a".to_string()]));
 
-    // A traveler being worked cannot be set aside.
-    assert!(f.pull_in("c", false).is_err());
+    // A bug came last, and is taken before the backlog, which keeps its order.
+    f.place("bug", "x", "bugs").unwrap();
+    assert_eq!(claim(&mut f, "loop", "dev").0, "x");
+    assert_eq!(at(&f, "backlog"), ["a", "b"]);
+
+    // Nothing is worked in a stock, so no routing may run a workflow there.
+    let mut config = jira();
+    config.routings[0].operations[0].run = Some("build".into());
+    assert!(config.validate().unwrap_err().contains("backlog, which is a stock"));
 
     f.place("ticket", "a", "done").unwrap();
     assert_eq!(is(&f, "a"), here("done", State::Finished));
@@ -165,13 +164,11 @@ fn journey_5_a_person_runs_the_board() {
 }
 
 #[test]
-fn journey_6_the_outside_world_and_another_traveler() {
+fn journey_6_the_outside_world() {
     let mut f = start(6);
     let mechanic: &[(&str, usize)] = &[("mechanic", 2)];
     work(&mut f, "loop", &[("planner", 1)], &mut Outside);
-    // b is after a's boxed: it does not move, however much room there is.
-    assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["a"]);
-    assert_eq!(is(&f, "b"), here("orders", State::Finished));
+    assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["a", "b"]);
 
     // Nothing works packed: a waits there for evidence.
     assert!(work(&mut f, "loop", mechanic, &mut Outside).is_empty());
@@ -180,12 +177,10 @@ fn journey_6_the_outside_world_and_another_traveler() {
 
     f.record("a", None, vec![Evidence::new("boxed", DONE).pointer("label abc123")]).unwrap();
     assert_eq!(is(&f, "a"), here("packed", State::Finished));
-    assert_eq!(work(&mut f, "loop", &[("planner", 1)], &mut Outside), ["b"]);
-    assert_eq!(work(&mut f, "loop", mechanic, &mut Outside), ["b"]);
+    f.pull("loop", &[], &Outside);
     assert_eq!(is(&f, "a"), here("shipped", State::Waiting));
 
     // Evidence that it is already further on moves it there; never back.
-    f.pull("loop", &[], &Outside);
     assert_eq!(is(&f, "b"), here("packed", State::Waiting));
     f.record("b", None, vec![Evidence::new("delivered", DONE)]).unwrap();
     assert_eq!(is(&f, "b"), here("shipped", State::Finished));

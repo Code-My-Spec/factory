@@ -1,7 +1,7 @@
 //! The nine journeys that spec the factory, each with the factory it starts
 //! from. The tests walk them; the page lets a person walk them by hand.
 
-use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Line, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
+use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
 
 pub struct Journey {
     pub title: &'static str,
@@ -10,8 +10,8 @@ pub struct Journey {
     pub start: fn() -> Factory,
 }
 
-const JIRA: &str = "A ticket board: backlog, todo (2), doing, review (1), done. Hold is worked by the lead.";
-const SHOP: &str = "A bicycle workshop, three lines. Office: orders, sorting, drawing. Workshop: bench (cut, measure, inspect; leaves measurements). Dispatch: packed, shipped. Wheels, repairs and bikes each have a routing.";
+const JIRA: &str = "A ticket board: bugs and backlog are stock, then doing, review (1), and done, a stock. Doing takes bugs before the backlog. Hold is worked by the lead.";
+const SHOP: &str = "A bicycle workshop. Orders is stock, then sorting, drawing, and the bench (cut, measure, inspect; leaves measurements). Packed and shipped are stock. Wheels, repairs and bikes each have a routing.";
 
 #[expect(clippy::too_many_lines, reason = "one literal per journey")]
 #[expect(clippy::unwrap_used, reason = "fixtures: a broken fixture should fail loudly")]
@@ -21,12 +21,12 @@ pub fn journeys() -> Vec<Journey> {
             title: "Backlog to done",
             on: JIRA,
             steps: &[
-                "Pull with dev free 1. The whole line settles: todo fills to 2, a is claimed at doing.",
+                "Pull with dev free 1. a is claimed at doing; the rest stay in the backlog.",
                 "Record work: done for a. It is finished, and stays until review pulls it.",
                 "Pull with reviewer free 1, record review: done, pull again. a is at done.",
                 "Load a broken config. It is refused, naming the routing and the station.",
             ],
-            start: || with(jira(false), "ticket", &["a", "b", "c", "d"]),
+            start: || with(jira(), "ticket", "backlog", &["a", "b", "c", "d"]),
         },
         Journey {
             title: "A failed run goes back, then to hold, then returns",
@@ -36,7 +36,7 @@ pub fn journeys() -> Vec<Journey> {
                 "Claim it again and record work: conflicted. Nothing routes that: it goes to hold.",
                 "Pull with lead free 1 and record fix: done. It is back at doing, at its old position.",
             ],
-            start: || with(jira(false), "ticket", &["a", "b", "c"]),
+            start: || with(jira(), "ticket", "backlog", &["a", "b", "c"]),
         },
         Journey {
             title: "Two loops, one dies",
@@ -47,7 +47,7 @@ pub fn journeys() -> Vec<Journey> {
                 "Pull as loop-b with dev free 1. It claims the ticket under a new run.",
                 "Record under loop-a's old run. Refused.",
             ],
-            start: || with(jira(false), "ticket", &["a", "b", "c"]),
+            start: || with(jira(), "ticket", "backlog", &["a", "b", "c"]),
         },
         Journey {
             title: "Two kinds take different routings",
@@ -58,35 +58,31 @@ pub fn journeys() -> Vec<Journey> {
                 "The wheel never visits sorting, and the repairs never visit drawing.",
             ],
             start: || {
-                let mut f = with(shop(), "repair", &["i1", "i2"]);
+                let mut f = with(shop(), "repair", "orders", &["i1", "i2"]);
                 f.place("wheel", "s1", "orders").unwrap();
                 f
             },
         },
         Journey {
-            title: "A person runs the board",
-            on: "The ticket board, with a manual gate on todo.",
+            title: "Stock is put in order, and bugs go first",
+            on: JIRA,
             steps: &[
-                "Pull. Nothing enters todo: it only takes what someone pulled in.",
-                "Move c to the top of backlog and pull b and c in. Pull: c is claimed first.",
+                "Move c to the top. Pull with dev free 1: c is claimed first.",
+                "Place a bug x in bugs. Pull with dev free 1: x is claimed before the backlog, though it came last.",
                 "Place a at done by hand. Place is the one call that names a station.",
             ],
-            start: || with(jira(true), "ticket", &["a", "b", "c"]),
+            start: || with(jira(), "ticket", "backlog", &["a", "b", "c"]),
         },
         Journey {
-            title: "Work waits on the outside world, and on another traveler",
+            title: "Work waits on the outside world",
             on: SHOP,
             steps: &[
-                "b is after a's boxed. Work a through the bench; b stays at orders however much room there is.",
+                "Work a through the bench.",
                 "Pull: a is at packed, waiting. Nothing works packed: its operation waits for evidence.",
-                "Record boxed on a with no run. It is finished at packed, and b may move.",
+                "Record boxed on a with no run. It is finished at packed.",
                 "Record delivered on a traveler waiting at packed. It is already further on, so it moves to shipped.",
             ],
-            start: || {
-                let mut f = with(shop(), "repair", &["a", "b"]);
-                f.get_mut("b").unwrap().after = vec![("a".into(), "boxed".into())];
-                f
-            },
+            start: || with(shop(), "repair", "orders", &["a", "b"]),
         },
         Journey {
             title: "The step is worked out from the evidence",
@@ -98,7 +94,7 @@ pub fn journeys() -> Vec<Journey> {
                 "Record inspect: done. The operation is done because measurements were left this visit.",
                 "Do the same for b without measurements. It goes to hold: missing evidence.",
             ],
-            start: || with(shop(), "repair", &["a", "b"]),
+            start: || with(shop(), "repair", "orders", &["a", "b"]),
         },
         Journey {
             title: "A bike waits for its wheels",
@@ -109,7 +105,7 @@ pub fn journeys() -> Vec<Journey> {
                 "Draw, make and box both wheels. Now the bench takes j.",
                 "A wheel the bike no longer lists goes to hold (the tests do this; here j's parts are fixed).",
             ],
-            start: || with(shop(), "bike", &["j"]),
+            start: || with(shop(), "bike", "orders", &["j"]),
         },
         Journey {
             title: "An engineer plugs in their own world",
@@ -120,7 +116,7 @@ pub fn journeys() -> Vec<Journey> {
                 "A step that is not yet done gives the traveler back, parked until word comes from outside.",
                 "A routing changed to a new version leaves a traveler on the line on its old one.",
             ],
-            start: || with(shop(), "repair", &["a"]),
+            start: || with(shop(), "repair", "orders", &["a"]),
         },
     ]
 }
@@ -147,46 +143,32 @@ impl Hooks for Outside {
     }
 }
 
-/// A factory with `keys` placed at the first station of its first line.
-#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "fixtures: a broken fixture should fail loudly")]
-fn with(config: Config, kind: &str, keys: &[&str]) -> Factory {
-    let first = config.lines[0].stations[0].name.clone();
+/// A factory with `keys` placed at `stock`.
+#[expect(clippy::unwrap_used, reason = "fixtures: a broken fixture should fail loudly")]
+fn with(config: Config, kind: &str, stock: &str, keys: &[&str]) -> Factory {
     let mut f = Factory::new(config).unwrap();
     for key in keys {
-        f.place(kind, key, &first).unwrap();
+        f.place(kind, key, stock).unwrap();
     }
     f
 }
 
-pub fn jira(manual: bool) -> Config {
+pub fn jira() -> Config {
     Config {
-        lines: vec![line(
-            "board",
-            vec![
-                station("backlog", None, Buffer::None),
-                Station { manual, ..station("todo", None, Buffer::Size(2)) },
-                station("doing", Some("dev"), Buffer::None),
-                station("review", Some("reviewer"), Buffer::Size(1)),
-                station("done", None, Buffer::None),
-            ],
-        )],
+        stocks: vec!["bugs".into(), "backlog".into(), "done".into()],
+        stations: vec![station("doing", "dev", Buffer::None), station("review", "reviewer", Buffer::Size(1))],
         workers: vec![worker("dev", false), worker("reviewer", true), worker("lead", true)],
         workflows: vec![
             workflow("build", vec![step("work", "dev", &[])]),
             workflow("review", vec![step("review", "reviewer", &[])]),
             workflow("resolve", vec![step("fix", "lead", &[])]),
         ],
-        routings: vec![routing(
-            "ticket",
-            1,
-            vec![
-                op("backlog", None),
-                op("todo", None),
-                op("doing", Some("build")),
-                Operation { on: map(&[("rejected", "doing")]), ..op("review", Some("review")) },
-                op("done", None),
-            ],
-        )],
+        routings: [("ticket", "backlog"), ("bug", "bugs")]
+            .map(|(kind, stock)| {
+                let review = Operation { on: map(&[("rejected", "doing")]), ..op("review", Some("review")) };
+                routing(kind, 1, vec![op(stock, None), op("doing", Some("build")), review, op("done", None)])
+            })
+            .into(),
         hold: Hold { worker: Some("lead".into()), run: Some("resolve".into()) },
     }
 }
@@ -194,8 +176,8 @@ pub fn jira(manual: bool) -> Config {
 /// The ticket board with a route to a station it does not have.
 #[expect(clippy::indexing_slicing, reason = "fixtures: a broken fixture should fail loudly")]
 pub fn broken() -> Config {
-    let mut config = jira(false);
-    config.routings[0].operations[3].on = map(&[("rejected", "nowhere")]);
+    let mut config = jira();
+    config.routings[0].operations[2].on = map(&[("rejected", "nowhere")]);
     config
 }
 
@@ -204,18 +186,8 @@ pub fn shop() -> Config {
     let packed = || Operation { produces: vec!["boxed".into()], ..op("packed", None) };
     let shipped = || Operation { produces: vec!["delivered".into()], ..op("shipped", None) };
     Config {
-        lines: vec![
-            line(
-                "office",
-                vec![
-                    station("orders", None, Buffer::None),
-                    station("sorting", Some("planner"), Buffer::All),
-                    station("drawing", Some("planner"), Buffer::None),
-                ],
-            ),
-            line("workshop", vec![station("bench", Some("mechanic"), Buffer::None)]),
-            line("dispatch", vec![station("packed", None, Buffer::None), station("shipped", None, Buffer::None)]),
-        ],
+        stocks: vec!["orders".into(), "packed".into(), "shipped".into()],
+        stations: vec![station("sorting", "planner", Buffer::All), station("drawing", "planner", Buffer::None), station("bench", "mechanic", Buffer::None)],
         workers: vec![worker("planner", false), worker("mechanic", false), worker("foreman", false)],
         workflows: vec![
             workflow("sort", vec![step("sort", "planner", &[])]),
@@ -269,12 +241,8 @@ pub fn shop_v2() -> Config {
     config
 }
 
-pub fn line(name: &str, stations: Vec<Station>) -> Line {
-    Line { name: name.into(), stations }
-}
-
-pub fn station(name: &str, worker: Option<&str>, buffer: Buffer) -> Station {
-    Station { name: name.into(), worker: worker.map(str::to_string), buffer, manual: false }
+pub fn station(name: &str, worker: &str, buffer: Buffer) -> Station {
+    Station { name: name.into(), worker: worker.into(), buffer }
 }
 
 pub fn worker(name: &str, person: bool) -> Worker {

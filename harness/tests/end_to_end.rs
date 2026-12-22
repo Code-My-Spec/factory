@@ -81,10 +81,10 @@ fn listen(answer: impl Fn(Value) -> Value + Send + 'static) -> String {
     url
 }
 
-/// An order book on a Phoenix channel, for one plant. It gives out a lone wheel, then a bike,
+/// An order book on a Phoenix channel, for one plant. It gives out a lone wheel, then a bike (none when `empty`),
 /// and pushes `cancelled` for the bike once `cancel` is set.
 #[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test helper: a failure should fail the test loudly")]
-fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc<Mutex<bool>>) -> String {
+fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc<Mutex<bool>>, empty: bool) -> String {
     use tungstenite::Message;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/socket/websocket?vsn=2.0.0", listener.local_addr().unwrap());
@@ -92,7 +92,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
-        let (mut given, mut pushed, mut sent) = (0, false, 0);
+        let (mut given, mut pushed, mut sent) = (if empty { 2 } else { 0 }, false, 0);
         loop {
             if *cancel.lock().unwrap() && !pushed {
                 pushed = true;
@@ -139,6 +139,8 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
             let reply = json!([frame[0], frame[1], frame[2], "phx_reply", {"status": "ok", "response": response}]);
             socket.send(Message::text(reply.to_string())).unwrap();
             if frame[3] == "send" {
+                // The order the works are to be taken in; the plant has nothing called `gone`.
+                socket.send(Message::text(json!([null, null, "plant:demo", "reorder", {"keys": ["gone", "s1", "lone"]}]).to_string())).unwrap();
                 let mut kept = frame[4].clone();
                 kept["id"] = json!(format!("m-{sent}"));
                 // Pushed twice, as at a second join before it was read: it is handled once.
@@ -192,9 +194,9 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
     let told = Arc::new(Mutex::new(Vec::<Value>::new()));
     let cancel = Arc::new(Mutex::new(false));
-    let orders = book(Arc::clone(&asked), Arc::clone(&told), Arc::clone(&cancel));
+    let orders = book(Arc::clone(&asked), Arc::clone(&told), Arc::clone(&cancel), false);
 
-    let _serve = harness(&["serve", &example(&dir, &events), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "2"]);
+    let _serve = harness(&["serve", &example(&dir, &events), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo"]);
     let port_file = dir.join("factory.db.port");
     wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
     let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
@@ -203,14 +205,14 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     // Orders are any grain: a wheel on its own, and a bike whose wheel the plant issues itself.
     until(&format!("{url}/travelers/lone"), at("packed", "waiting"));
     until(&format!("{url}/travelers/s1"), at("packed", "waiting"));
-    // With two orders open it asks for no more, and says what it holds.
-    wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["want"] == false && a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop" && a["makes"] == json!(["bike", "wheel"])));
+    // It says what it holds.
+    wait("an ask that holds both", || asked.lock().unwrap().iter().any(|a| a["holding"] == json!(["j", "lone"]) && a["plant"] == "laptop" && a["makes"] == json!(["bike", "wheel"])));
     assert_eq!(asked.lock().unwrap().iter().filter(|a| a["holding"] == json!([])).count(), 1, "it asked twice before it was answered");
 
-    // The lone wheel is boxed: the book is told it is done, and then the plant wants another.
+    // The lone wheel is boxed: the book is told it is done.
     ureq::post(&format!("{url}/travelers/lone/evidence")).send_json(json!({"evidence": [{"name": "boxed"}]})).unwrap();
     wait("lone reported done", || asked.lock().unwrap().iter().any(|a| a["done"] == json!(["lone"])));
-    wait("lone no longer reported", || asked.lock().unwrap().last().is_some_and(|a| a["done"] == json!([]) && a["want"] == true));
+    wait("lone no longer reported", || asked.lock().unwrap().last().is_some_and(|a| a["done"] == json!([])));
 
     // Every change was said on the channel too, and the plant asked only when it had news.
     assert!(told.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "lone" && e["plant"] == "laptop"));
@@ -223,6 +225,10 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     // A message goes up to the server, which keeps it. One for a worker no loop here works as waits, unread.
     ureq::post(&format!("{url}/messages")).send_json(json!({"from": "mechanic", "to": "support", "text": "it wobbles"})).unwrap();
     wait("the message came back for support", || get(&format!("{url}/messages")).is_some_and(|all| all == json!([{"id": "m-1", "from": "mechanic", "to": "support", "text": "it wobbles"}])));
+
+    // The book puts the wheel it holds in a new order, and the plant follows with no restart.
+    let position = |key: &str| get(&format!("{url}/travelers/{key}")).and_then(|t| t["traveler"]["position"].as_u64());
+    wait("s1 ahead of lone", || position("s1") < position("lone"));
 
     // The book cancels the bike: the plant drops it and its wheel, and says so.
     *cancel.lock().unwrap() = true;
@@ -456,8 +462,8 @@ else:
     assert!(matches!(refused, Err(ureq::Error::Status(422, _))));
 
     let told = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let orders = book(Arc::new(Mutex::new(vec![])), Arc::clone(&told), Arc::new(Mutex::new(false)));
-    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo", "--open", "0"]);
+    let orders = book(Arc::new(Mutex::new(vec![])), Arc::clone(&told), Arc::new(Mutex::new(false)), true);
+    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", db.to_str().unwrap(), "--port", "0", "--name", "laptop", "--orders", &orders, "--topic", "plant:demo"]);
     let port_file = dir.join("factory.db.port");
     wait("the port file", || std::fs::read_to_string(&port_file).is_ok_and(|port| !port.is_empty()));
     let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(&port_file).unwrap());
