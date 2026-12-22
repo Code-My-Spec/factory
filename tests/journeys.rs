@@ -416,3 +416,67 @@ fn a_step_past_its_limit_or_the_same_failure_three_times_ends_stuck() {
     assert_eq!(is(&f, "a"), here(HOLD, State::Waiting));
     assert_eq!(f.get("a").unwrap().evidence.last().unwrap().verdict, STUCK);
 }
+
+#[test]
+fn a_line_works_only_to_keep_the_stock_it_fills_at_its_minimum() {
+    let mut config = Config {
+        stocks: vec!["backlog".into(), "ready".into(), "done".into()],
+        minimum: [("ready".to_string(), 2)].into(),
+        lines: vec![line("interview", 3, vec![station("talk", "asker")]), line("build", 1, vec![station("make", "dev")])],
+        workers: vec![worker("asker", true), worker("dev", false)],
+        workflows: vec![workflow("talk", vec![Step { name: "talk".into(), ..Step::default() }]), workflow("make", vec![Step { name: "make".into(), ..Step::default() }])],
+        routings: vec![routing("journey", 1, vec![op("backlog", None), op("talk", Some("talk")), op("ready", None), Operation { kit: Some("made".into()), ..op("make", Some("make")) }, op("done", None)])],
+        hold: Hold::default(),
+    };
+    let mut f = Factory::new(config.clone()).unwrap();
+    let ten: Vec<String> = (0..10).map(|n| format!("j{n}")).collect();
+    for key in &ten {
+        f.place("journey", key, "backlog").unwrap();
+    }
+    let ask = |f: &mut Factory| f.pull("loop", &[("asker", 9)]);
+    let talked = |f: &mut Factory, claims: Vec<(String, String)>| claims.iter().for_each(|(key, run)| say(f, key, run, "talk", DONE));
+    let keys = |claims: &[(String, String)]| claims.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+
+    // Three could be asked at once, but two are wanted: what is on its way counts, and so does what is there.
+    let two = ask(&mut f);
+    assert_eq!(keys(&two), ["j0", "j1"]);
+    assert!(ask(&mut f).is_empty());
+    talked(&mut f, two);
+    assert!(ask(&mut f).is_empty());
+    assert_eq!((at(&f, "ready").len(), at(&f, "backlog").len()), (2, 8));
+
+    // One is taken to be built, and the next is asked about.
+    let (key, run) = claim(&mut f, "loop", "dev");
+    assert_eq!(key, "j0");
+    let one = ask(&mut f);
+    assert_eq!(keys(&one), ["j2"]);
+    talked(&mut f, one);
+    assert!(ask(&mut f).is_empty());
+
+    // Pulled in by hand, one goes on though the stock is full.
+    f.record("j7", None, vec![Evidence::new(PULLED, DONE)]).unwrap();
+    let pulled = ask(&mut f);
+    assert_eq!(keys(&pulled), ["j7"]);
+    talked(&mut f, pulled);
+    f.pull("loop", &[]);
+    assert_eq!(at(&f, "ready"), ["j1", "j2", "j7"]);
+
+    // Work that still needs other work is no stock: with two of the three blocked, one more is asked about.
+    for key in ["j1", "j2"] {
+        f.record(key, None, vec![Evidence::new(NEEDS, DONE).pointer("j9")]).unwrap();
+    }
+    assert_eq!(keys(&ask(&mut f)), ["j3"]);
+    assert!(ask(&mut f).is_empty());
+    say(&mut f, "j0", &run, "make", DONE);
+    assert_eq!(claim(&mut f, "loop", "dev").0, "j7");
+
+    // A minimum of none is by hand only. One on a stock nothing takes from would stop its line for good.
+    config.minimum = [("ready".to_string(), 0)].into();
+    let mut f = Factory::new(config.clone()).unwrap();
+    f.place("journey", "a", "backlog").unwrap();
+    assert!(ask(&mut f).is_empty());
+    f.record("a", None, vec![Evidence::new(PULLED, DONE)]).unwrap();
+    assert_eq!(keys(&ask(&mut f)), ["a"]);
+    config.minimum = [("done".to_string(), 2)].into();
+    assert!(config.validate().unwrap_err().contains("minimum done"));
+}

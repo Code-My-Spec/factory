@@ -156,6 +156,7 @@ fn with(config: Config, kind: &str, stock: &str, keys: &[&str]) -> Factory {
 pub fn jira() -> Config {
     Config {
         stocks: vec!["bugs".into(), "backlog".into(), "done".into()],
+        minimum: BTreeMap::new(),
         lines: vec![line("build", 2, vec![station("doing", "dev")]), line("review", 1, vec![station("review", "reviewer")])],
         workers: vec![worker("dev", false), worker("reviewer", true), worker("lead", true)],
         workflows: vec![
@@ -187,6 +188,7 @@ pub fn shop() -> Config {
     let shipped = || Operation { produces: vec!["delivered".into()], ..op("shipped", None) };
     Config {
         stocks: vec!["orders".into(), "packed".into(), "shipped".into()],
+        minimum: BTreeMap::new(),
         lines: vec![
             line("office", 0, vec![station("sorting", "planner"), station("drawing", "planner")]),
             line("workshop", 0, vec![station("bench", "mechanic")]),

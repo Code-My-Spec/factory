@@ -77,6 +77,7 @@ To build software with GitHub Spec Kit on the factory, see [factory-spec-kit](ht
 | **Station** | A place where work is done. |
 | **Line** | Stations a piece of work goes through without being set down. How many of a line there are is how much is worked at once. A piece holds its line until it leaves it, even while it waits. |
 | **Stock** | An ordered list of work waiting between lines. A free line takes the top. One fed by two stocks takes from the one named first. |
+| **Minimum** | How much ready work a stock is kept filled to. The line before it stops once that much is there or on its way, and starts again when some is taken. Work pulled in by hand goes on regardless. |
 | **Worker** | Who does the work at a station, and how many pieces they can take at once. |
 | **Kit** | The other work a piece needs finished first. It stays in stock, and the next one is taken, until its kit is full. |
 | **Workflow** | The steps done at a station, in order. A failed step can send the work back to an earlier one. |

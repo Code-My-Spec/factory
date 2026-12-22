@@ -216,7 +216,7 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
 
     // The floor was said as it joined, and each piece as it changed: j waits for its box, and lone is off the floor.
     let floor = told.lock().unwrap().iter().find(|e| !e["lines"].is_null()).cloned().unwrap();
-    assert_eq!(floor, json!({"plant": "laptop", "stocks": ["orders", "packed"], "pieces": [],
+    assert_eq!(floor, json!({"plant": "laptop", "stocks": ["orders", "packed"], "minimum": {}, "pieces": [],
         "lines": [{"name": "workshop", "count": 0, "stations": ["bench"], "takes": ["orders"], "leaves": ["packed"]}]}));
     let piece = |key: &str| told.lock().unwrap().iter().rev().find(|e| e["traveler"]["key"] == key).unwrap()["piece"].clone();
     wait("lone off the floor", || piece("lone").is_null());

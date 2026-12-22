@@ -23,6 +23,8 @@ pub const STUCK: &str = "stuck";
 pub const INSUFFICIENT: &str = "insufficient";
 /// The evidence that says which other travelers a workpiece cannot be started without: its kit.
 pub const NEEDS: &str = "needs";
+/// The evidence that someone pulled a workpiece in by hand: it goes on whatever the stocks ahead of it hold.
+pub const PULLED: &str = "pulled";
 
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -127,6 +129,11 @@ pub struct Config {
     /// Where finished work rests until a line has room for it, in the
     /// factory's order. A line two stocks feed takes from the one named first.
     pub stocks: Vec<String>,
+    /// How much ready work a stock is kept filled to. A line that would fill
+    /// it takes nothing more in while that much is in it or on its way, so
+    /// what the stock gives out is what sets the line going. 0 is by hand
+    /// only; a stock not named here is filled with whatever there is.
+    pub minimum: BTreeMap<String, usize>,
     pub lines: Vec<Line>,
     pub workers: Vec<Worker>,
     pub workflows: Vec<Workflow>,
@@ -157,6 +164,11 @@ impl Config {
             if names.iter().take(i).any(|o| o == name) {
                 return Err(format!("station {name}: named twice"));
             }
+        }
+        // Nothing takes from the last stock of a routing, so one kept at a minimum fills once and stops the line for good.
+        let drawn = |stock: &String| self.stocks.contains(stock) && self.routings.iter().all(|r| r.operations.last().is_none_or(|op| &op.at != stock));
+        if let Some(stock) = self.minimum.keys().find(|stock| !drawn(stock)) {
+            return Err(format!("minimum {stock}: it is not a stock that work is taken from"));
         }
         if let Some(s) = self.stations().find(|s| !worker(&s.worker)) {
             return Err(format!("station {}: its worker {:?} is not a worker of the factory", s.name, s.worker));
@@ -434,8 +446,9 @@ impl Factory {
 
     /// The one rule. Until nothing more moves, each stock takes what is
     /// finished for it, then each line, back to front, moves on what it
-    /// carries and, where it has a place, takes the next finished traveler
-    /// whose kit is full: from the stock named first, lowest position first.
+    /// carries and, where it has a place and the stock it fills is below its
+    /// minimum, takes the next finished traveler whose kit is full: from the
+    /// stock named first, lowest position first.
     /// Then each free worker claims the lowest-position waiting travelers at
     /// its stations. Gives each claimed key with its run.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
@@ -458,7 +471,8 @@ impl Factory {
                 let mut feed: Vec<(usize, String)> = (0..self.travelers.len()).filter_map(|i| Some((i, self.next(i)?))).filter(|(_, to)| on(to).is_some()).collect();
                 feed.sort_by_key(|&(i, _)| (std::cmp::Reverse(on(&self.travelers[i].station)), rank(&self.travelers[i])));
                 for (i, to) in feed {
-                    if self.room(&to, free) > 0 && (on(&self.travelers[i].station).is_some() || line.count == 0 || self.carries(line, false) < line.count) {
+                    let carried = on(&self.travelers[i].station).is_some();
+                    if self.room(&to, free) > 0 && (carried || self.wanted(i) && (line.count == 0 || self.carries(line, false) < line.count)) {
                         // Why it was sent back to stock goes with it onto the line.
                         let sent = self.travelers[i].evidence.last().filter(|e| e.name == ARRIVED).cloned().unwrap_or_default();
                         self.move_to(i, &to, &sent.verdict, &sent.note);
@@ -654,6 +668,21 @@ impl Factory {
         let ops = self.operations(t);
         let next = ops.iter().position(|o| o.at == t.station).and_then(|at| ops.get(at + 1))?;
         (t.state == State::Finished && self.ready(t, next)).then(|| next.at.clone())
+    }
+
+    // Whether the stock that traveler `i` would be made for is short of it, or someone pulled it in.
+    #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
+    fn wanted(&self, i: usize) -> bool {
+        let t = &self.travelers[i];
+        let ahead = self.operations(t).iter().skip_while(|op| op.at != t.station).skip(1).find(|op| self.config.stocks.contains(&op.at));
+        let Some((stock, minimum)) = ahead.and_then(|op| self.config.minimum.get_key_value(&op.at)) else { return true };
+        t.has(PULLED) || self.travelers.iter().filter(|t| self.supplies(t, stock)).count() < *minimum
+    }
+
+    // Whether `t` is ready work in `stock`, or on a line on its way there. One whose kit is not full is no use to who takes from it.
+    fn supplies(&self, t: &Traveler, stock: &str) -> bool {
+        let mut ahead = self.operations(t).iter().skip_while(|op| op.at != t.station).skip_while(|op| !self.config.stocks.contains(&op.at));
+        ahead.next().is_some_and(|op| op.at == stock) && ahead.next().is_some_and(|op| self.ready(t, op))
     }
 
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]

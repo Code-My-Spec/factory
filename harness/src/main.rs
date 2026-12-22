@@ -591,7 +591,7 @@ impl App {
             .iter()
             .map(|line| json!({ "name": line.name, "count": line.count, "stations": line.stations.iter().map(|s| &s.name).collect::<Vec<_>>(), "takes": next_to(line, true), "leaves": next_to(line, false) }))
             .collect();
-        json!({ "plant": self.name, "stocks": config.stocks, "lines": lines, "pieces": self.factory.travelers.iter().filter_map(|t| self.piece(t)).collect::<Vec<_>>() })
+        json!({ "plant": self.name, "stocks": config.stocks, "minimum": config.minimum, "lines": lines, "pieces": self.factory.travelers.iter().filter_map(|t| self.piece(t)).collect::<Vec<_>>() })
     }
 
     fn view(&self, traveler: &Traveler) -> Value {
