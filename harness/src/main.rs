@@ -652,6 +652,10 @@ impl App {
             let first = self.factory.config.latest(kind).and_then(|r| r.operations.first()).map(|op| op.at.clone());
             let placed = self.factory.place(kind, key, &first.ok_or(format!("the order {key} is a {kind}, which this plant has no routing for"))?)?;
             placed.note = said["order"]["note"].as_str().map(str::to_string);
+            // An order may come with what is already known of it.
+            if let Ok(known) = serde_json::from_value::<Vec<Evidence>>(said["order"]["evidence"].clone()) {
+                self.factory.record(key, None, known)?;
+            }
             self.db.execute("INSERT OR IGNORE INTO orders (key) VALUES (?1)", [key]).map_err(|e| e.to_string())?;
         }
         self.keep(&before)
@@ -1035,8 +1039,8 @@ mod tests {
             app.factory.pull("loop", &[]);
             app.keep(&before).unwrap();
         };
+        app.told(&json!({}), &json!({ "order": { "kind": "bike", "key": "b", "evidence": [{ "name": "noise", "verdict": "over" }] } })).unwrap();
         app.factory.place("bike", "b", "done").unwrap();
-        app.factory.record("b", None, vec![Evidence::new("noise", "over")]).unwrap();
         pull(&mut app);
         assert_eq!(app.asking().unwrap()["holding"], json!(["oil-1"]));
         assert!(heard.try_iter().any(|e| e["traveler"]["key"] == "oil-1" && e["traveler"]["evidence"].as_array().unwrap().iter().any(|e| e["name"] == "issued")));
