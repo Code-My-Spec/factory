@@ -46,7 +46,7 @@
 //! `Bearer <token>` in `authorization`, bare in any other header.
 // shortcut: no sign-in, so it listens on this machine only; give it tokens before it listens anywhere else.
 
-use factory::{Config, Evidence, Factory, Line, State, Traveler, DONE, HOLD};
+use factory::{Config, Evidence, Factory, Line, State, Traveler, DONE, HOLD, ISSUED};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -637,7 +637,12 @@ impl App {
         // A cancelled order is dropped: at hold its worker would only send it back to work.
         // Whatever its runs left on disk stays there.
         for key in keys(&said["cancelled"]) {
-            self.factory.travelers.retain(|t| t.key != key);
+            // One the factory ordered itself is closed and kept: gone, it would be ordered again at once.
+            let own = self.factory.get(&key).filter(|t| t.has(ISSUED)).and_then(|t| Some((t.kind.clone(), self.factory.config.routing(&t.kind, t.version)?.operations.last()?.at.clone())));
+            match own {
+                Some((kind, last)) => _ = self.factory.place(&kind, &key, &last)?,
+                None => self.factory.travelers.retain(|t| t.key != key),
+            }
             self.db.execute("DELETE FROM orders WHERE key = ?1", [&key]).map_err(|e| e.to_string())?;
         }
         for key in keys(&asked["done"]) {
@@ -681,6 +686,10 @@ impl App {
         for traveler in &self.factory.travelers {
             let body = json!(traveler).to_string();
             if before.get(&traveler.key) != Some(&body) {
+                // Ordered by the factory itself, it is an order this plant holds like any other.
+                if !before.contains_key(&traveler.key) && traveler.has(ISSUED) {
+                    self.db.execute("INSERT OR IGNORE INTO orders (key) VALUES (?1)", [&traveler.key]).map_err(|e| e.to_string())?;
+                }
                 self.db
                     .execute("INSERT INTO travelers (key, body) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET body = ?2", [&traveler.key, &body])
                     .map_err(|e| format!("not saved: {e}"))?;
@@ -996,5 +1005,44 @@ mod tests {
             .max()
             .unwrap_or_default();
         assert!(slowest < Duration::from_secs(3), "a reader waited {slowest:?} on a held command");
+    }
+
+    #[test]
+    fn an_order_the_plant_issued_is_held_like_any_other_and_one_stopped_is_not_issued_again() {
+        let config = r#"{"stocks": ["ready", "done"], "lines": [{"name": "shop", "count": 1, "stations": [{"name": "bench", "worker": "dev"}]}], "workers": [{"name": "dev"}],
+            "workflows": [{"name": "oil", "steps": [{"name": "oil", "actor": "dev"}]}], "routings": [{"kind": "bike", "operations": [{"at": "ready"}, {"at": "done"}]},
+            {"kind": "oil", "operations": [{"at": "ready"}, {"at": "bench", "run": "oil"}, {"at": "done"}]}], "standing": [{"kind": "oil", "every": 1, "at": "done"}]}"#;
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE travelers (key TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE orders (key TEXT PRIMARY KEY);").unwrap();
+        let (up, heard) = mpsc::channel();
+        let mut app = App {
+            name: "laptop".into(),
+            factory: Factory::load(serde_json::from_str::<Settings>(config).unwrap().factory, vec![]).unwrap(),
+            db,
+            hooks: Commands::default(),
+            seen: HashMap::new(),
+            started: 0,
+            timeout: 60,
+            events: mpsc::channel().0,
+            up: Some(up),
+            outbox: vec![],
+            inbox: vec![],
+            acks: vec![],
+            read: HashSet::new(),
+        };
+        let pull = |app: &mut App| {
+            let before = app.bodies();
+            app.factory.pull("loop", &[]);
+            app.keep(&before).unwrap();
+        };
+        app.factory.place("bike", "b", "done").unwrap();
+        pull(&mut app);
+        assert_eq!(app.asking().unwrap()["holding"], json!(["oil-1"]));
+        assert!(heard.try_iter().any(|e| e["traveler"]["key"] == "oil-1" && e["traveler"]["evidence"].as_array().unwrap().iter().any(|e| e["name"] == "issued")));
+
+        app.told(&json!({}), &json!({ "cancelled": ["oil-1"] })).unwrap();
+        pull(&mut app);
+        assert_eq!(app.factory.get("oil-1").unwrap().station, "done");
+        assert_eq!(app.asking().unwrap()["holding"], json!([]));
     }
 }
