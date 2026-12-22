@@ -24,6 +24,8 @@ flowchart LR
 
 ## Run a blog factory
 
+For a longer walkthrough of this example, read [Build your first software factory](https://codemyspec.com/blog/build-your-first-software-factory).
+
 You need [Rust](https://rustup.rs) and [Claude Code](https://claude.com/claude-code), signed in. To use another agent, change one line in [`examples/blog/step.sh`](examples/blog/step.sh).
 
 ```sh
