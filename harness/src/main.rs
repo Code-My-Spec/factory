@@ -68,23 +68,6 @@ struct Settings {
     events: Vec<String>,
 }
 
-/// Reads the config file. One written before there were `stocks` still opens: a station with no worker on one
-/// of its lines is a stock.
-fn settings(text: &str) -> Result<Settings, serde_json::Error> {
-    let mut config: Value = serde_json::from_str(text)?;
-    if config["stocks"].is_null() {
-        let mut stocks = vec![];
-        for line in config["lines"].as_array_mut().into_iter().flatten() {
-            let stations = line["stations"].as_array_mut().map(std::mem::take).unwrap_or_default();
-            let (worked, rest): (Vec<Value>, Vec<Value>) = stations.into_iter().partition(|s| s["worker"].is_string());
-            line["stations"] = json!(worked);
-            stocks.extend(rest.into_iter().map(|s| s["name"].clone()));
-        }
-        config["stocks"] = json!(stocks);
-    }
-    serde_json::from_value(config)
-}
-
 /// One command a hook: JSON on its standard input, JSON on its standard output.
 /// Each also gets `FACTORY_STEP`, `FACTORY_KIND` and `FACTORY_KEY` in its environment, and a signed-in
 /// plant's get `FACTORY_SERVER` and `FACTORY_TOKEN`, to call the server as the plant.
@@ -263,7 +246,7 @@ fn serve(config: &str, state_dir: &str, flag: &dyn Fn(&str, &str) -> String) -> 
     }
     let timeout: u64 = flag("--timeout", "60").parse().map_err(|e| format!("--timeout is a number of seconds: {e}"))?;
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
-    let settings = settings(&text).map_err(|e| format!("{config}: {e}"))?;
+    let settings: Settings = serde_json::from_str(&text).map_err(|e| format!("{config}: {e}"))?;
 
     let db = rusqlite::Connection::open(db_path).map_err(|e| format!("{db_path}: {e}"))?;
     // orders: the travelers this plant took from the order book, until the book knows they are finished.
@@ -944,7 +927,7 @@ mod tests {
     fn a_config_written_with_lines_still_opens_and_its_stations_with_no_worker_are_stock() {
         let old = r#"{"lines": [{"name": "make", "stations": [{"name": "write", "worker": "writer", "buffer": 20}]},
             {"name": "after", "stations": [{"name": "measured"}]}], "workers": [{"name": "writer"}]}"#;
-        let factory = settings(old).unwrap().factory;
+        let factory = serde_json::from_str::<Settings>(old).unwrap().factory.stocked();
         factory.validate().unwrap();
         assert_eq!(factory.stocks, ["measured"]);
         assert_eq!(factory.station("write").unwrap().buffer, factory::Buffer::Size(20));
@@ -955,7 +938,7 @@ mod tests {
     fn a_loop_is_as_many_of_each_worker_as_its_lines_have_places_for() {
         let config = r#"{"stocks": [], "lines": [{"name": "product", "count": 1, "stations": [{"name": "triage", "worker": "pm"}, {"name": "specify", "worker": "pm"}]},
             {"name": "production", "count": 4, "stations": [{"name": "build", "worker": "coder"}]}], "workers": [{"name": "pm"}, {"name": "coder"}, {"name": "manager"}]}"#;
-        let hands = hands(&settings(config).unwrap().factory);
+        let hands = hands(&serde_json::from_str::<Settings>(config).unwrap().factory);
         assert_eq!(hands, BTreeMap::from([("coder".into(), 4), ("manager".into(), 1), ("pm".into(), 1)]));
     }
 

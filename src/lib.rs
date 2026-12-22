@@ -185,6 +185,17 @@ pub struct Config {
 }
 
 impl Config {
+    /// A config written before there were stocks kept them on its lines, as stations with no worker: taken off, each is a stock.
+    #[must_use]
+    pub fn stocked(mut self) -> Config {
+        for line in &mut self.lines {
+            let (worked, rest) = std::mem::take(&mut line.stations).into_iter().partition(|s: &Station| !s.worker.is_empty());
+            line.stations = worked;
+            self.stocks.extend(rest.into_iter().map(|s| s.name));
+        }
+        self
+    }
+
     /// Refuses a configuration that names something it does not have, saying where.
     pub fn validate(&self) -> Result<(), String> {
         let worker = |name: &String| self.workers.iter().any(|w| &w.name == name);
@@ -412,6 +423,7 @@ impl Factory {
 
     /// A factory with the travelers its holder kept.
     pub fn load(config: Config, travelers: Vec<Traveler>) -> Result<Factory, String> {
+        let config = config.stocked();
         config.validate()?;
         // Run names are never given out twice, so a lost run's late evidence is always refused.
         let number = |run: &Option<String>| run.as_ref()?.rsplit('#').next()?.parse::<usize>().ok();
