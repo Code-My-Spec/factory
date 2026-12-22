@@ -220,7 +220,9 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
         "lines": [{"name": "workshop", "count": 0, "stations": ["bench"], "takes": ["orders"], "leaves": ["packed"]}]}));
     let piece = |key: &str| told.lock().unwrap().iter().rev().find(|e| e["traveler"]["key"] == key).unwrap()["piece"].clone();
     wait("lone off the floor", || piece("lone").is_null());
-    assert_eq!((&piece("j")["station"], &piece("j")["state"]), (&json!("packed"), &json!("waiting")));
+    assert_eq!((&piece("j")["station"], &piece("j")["state"], &piece("j")["steps"]), (&json!("packed"), &json!("waiting"), &json!([])));
+    let made = told.lock().unwrap().iter().find(|e| e["piece"]["key"] == "j" && e["piece"]["station"] == "bench").unwrap()["piece"]["steps"].clone();
+    assert_eq!(made, json!([{"name": "cut", "actor": "mechanic"}, {"name": "measure", "actor": "gauge"}]));
 
     // Every change was said on the channel too, and the plant asked only when it had news.
     assert!(told.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "lone" && e["plant"] == "laptop"));

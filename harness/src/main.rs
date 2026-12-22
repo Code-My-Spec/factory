@@ -556,14 +556,16 @@ impl App {
 
     /// A traveler, with the step it is to be worked at now, if a run holds it.
     /// Where a traveler is and what is happening to it, in short: `step` is the one being worked, `waits` the one that
-    /// waits on someone outside. None for one at the end of its routing.
+    /// waits on someone outside, `steps` all those of the workflow it is in. None for one at the end of its routing.
     fn piece(&self, t: &Traveler) -> Option<Value> {
         let last = self.factory.config.routing(&t.kind, t.version).and_then(|r| r.operations.last());
         if t.state == State::Finished && last.is_some_and(|op| op.at == t.station) {
             return None;
         }
         let (step, waits) = (self.factory.step(&t.key).map(|s| s.name), self.factory.waits(&t.key).map(|s| s.name));
-        Some(json!({ "key": t.key, "kind": t.kind, "station": t.station, "state": t.state, "position": t.position, "step": step, "waits": waits, "needs": t.needs() }))
+        let run = if t.station == HOLD { self.factory.config.hold.run.as_ref() } else { self.factory.operation(t).and_then(|op| op.run.as_ref()) };
+        let steps: Vec<Value> = run.and_then(|run| self.factory.config.workflow(run)).into_iter().flat_map(|w| &w.steps).map(|s| json!({ "name": s.name, "actor": s.actor })).collect();
+        Some(json!({ "key": t.key, "kind": t.kind, "station": t.station, "state": t.state, "position": t.position, "step": step, "waits": waits, "steps": steps, "needs": t.needs() }))
     }
 
     /// The shop floor, for whoever shows it: the stocks, the lines with what each takes from and leaves its work in,
