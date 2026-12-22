@@ -460,7 +460,7 @@ fn a_line_works_only_to_keep_the_stock_it_fills_at_its_minimum() {
         workers: vec![worker("asker", true), worker("dev", false)],
         workflows: vec![workflow("talk", vec![Step { name: "talk".into(), ..Step::default() }]), workflow("make", vec![Step { name: "make".into(), ..Step::default() }])],
         routings: vec![routing("journey", 1, vec![op("backlog", None), op("talk", Some("talk")), op("ready", None), Operation { kit: Some("made".into()), ..op("make", Some("make")) }, op("done", None)])],
-        hold: Hold::default(),
+        ..Config::default()
     };
     let mut f = Factory::new(config.clone()).unwrap();
     let ten: Vec<String> = (0..10).map(|n| format!("j{n}")).collect();
@@ -525,7 +525,7 @@ fn work_under_way_goes_from_line_to_line_whatever_the_stock_ahead_holds() {
         workers: vec![worker("pm", false), worker("architect", false)],
         workflows: vec![step("write"), step("plan")],
         routings: vec![routing("story", 1, vec![op("backlog", None), op("write", Some("write")), op("plan", Some("plan")), op("ready", None), op("done", None)])],
-        hold: Hold::default(),
+        ..Config::default()
     };
     let mut f = Factory::new(config).unwrap();
     f.place("story", "a", "backlog").unwrap();
@@ -535,4 +535,52 @@ fn work_under_way_goes_from_line_to_line_whatever_the_stock_ahead_holds() {
     // It is itself the one the stock is waiting for: it is not held back on the line, and no other is begun.
     assert_eq!(claim(&mut f, "loop", "architect").0, "a");
     assert!(f.pull("loop", &[("pm", 1)]).is_empty());
+}
+
+#[test]
+fn a_standing_order_is_issued_each_time_enough_work_has_come_to_a_stock() {
+    let make = || workflow("make", vec![Step { name: "make".into(), ..Step::default() }]);
+    let config = Config {
+        stocks: vec!["ready".into(), "done".into()],
+        lines: vec![line("build", 1, vec![station("make", "dev")])],
+        workers: vec![worker("dev", false)],
+        workflows: vec![make()],
+        routings: vec![
+            routing("order", 1, vec![op("ready", None), op("make", Some("make")), op("done", None)]),
+            routing("oil", 1, vec![op("ready", None), op("make", Some("make")), op("done", None)]),
+        ],
+        standing: vec![Standing { kind: "oil".into(), every: 3, at: "done".into() }],
+        ..Config::default()
+    };
+    let mut f = Factory::new(config.clone()).unwrap();
+    let oils = |f: &Factory| f.travelers.iter().filter(|t| t.kind == "oil").map(|t| t.key.clone()).collect::<Vec<_>>();
+    let land = |f: &mut Factory, n: usize| {
+        for _ in 0..n {
+            let key = format!("o{}", f.travelers.len());
+            f.place("order", &key, "done").unwrap();
+        }
+    };
+    land(&mut f, 2);
+    f.pull("loop", &[]);
+    assert!(oils(&f).is_empty());
+    land(&mut f, 1);
+    f.pull("loop", &[]);
+    f.pull("loop", &[]);
+    assert_eq!(oils(&f), ["oil-1"]);
+    assert!(f.get("oil-1").unwrap().has(ISSUED));
+
+    // Two more turns come round while it is open, and no other is ordered. Done, it counts for none itself.
+    land(&mut f, 7);
+    f.pull("loop", &[]);
+    assert_eq!(oils(&f), ["oil-1"]);
+    let (key, run) = claim(&mut f, "loop", "dev");
+    say(&mut f, &key, &run, "make", DONE);
+    f.pull("loop", &[]);
+    f.pull("loop", &[]);
+    assert_eq!(oils(&f), ["oil-1", "oil-3"]);
+    assert_eq!(is(&f, "oil-1"), here("done", State::Finished));
+
+    for wrong in [Standing { every: 0, ..config.standing[0].clone() }, Standing { at: "make".into(), ..config.standing[0].clone() }, Standing { kind: "paint".into(), ..config.standing[0].clone() }] {
+        assert!(Config { standing: vec![wrong], ..config.clone() }.validate().unwrap_err().contains("standing order"));
+    }
 }

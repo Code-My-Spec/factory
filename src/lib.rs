@@ -23,6 +23,8 @@ pub const STUCK: &str = "stuck";
 pub const INSUFFICIENT: &str = "insufficient";
 /// The evidence that says which other travelers a workpiece cannot be started without: its kit.
 pub const NEEDS: &str = "needs";
+/// The evidence on a workpiece the factory ordered itself, by a standing order.
+pub const ISSUED: &str = "issued";
 /// The evidence that someone pulled a workpiece in by hand: it goes on whatever the stocks ahead of it hold.
 pub const PULLED: &str = "pulled";
 
@@ -113,6 +115,17 @@ pub struct Routing {
     pub operations: Vec<Operation>,
 }
 
+/// Work the factory orders itself: one of `kind`, each time `every` more works of other kinds have come to the stock
+/// `at`. While one of its kind is open no other is ordered.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "json", serde(default))]
+pub struct Standing {
+    pub kind: String,
+    pub every: usize,
+    pub at: String,
+}
+
 /// Who works hold, and by which workflow. `done` there sends the traveler back where it came from.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -138,6 +151,7 @@ pub struct Config {
     pub workers: Vec<Worker>,
     pub workflows: Vec<Workflow>,
     pub routings: Vec<Routing>,
+    pub standing: Vec<Standing>,
     pub hold: Hold,
 }
 
@@ -211,6 +225,15 @@ impl Config {
                 if let Some((outcome, to)) = op.on.iter().find(|(_, to)| *to != HOLD && !self.has(to)) {
                     return Err(format!("{at}: at {} it sends {outcome} to {to}, which is not a station or a stock", op.at));
                 }
+            }
+        }
+        for s in &self.standing {
+            let at = format!("standing order {}", s.kind);
+            if s.every == 0 || !self.stocks.contains(&s.at) {
+                return Err(format!("{at}: it is ordered every {} works at {:?}, and needs a number and a stock", s.every, s.at));
+            }
+            if self.latest(&s.kind).is_none_or(|r| r.operations.is_empty()) {
+                return Err(format!("{at}: there is no routing for its kind"));
             }
         }
         if let Some(w) = self.hold.worker.as_ref().filter(|w| !worker(w)) {
@@ -454,7 +477,7 @@ impl Factory {
         Ok(&mut self.travelers[i])
     }
 
-    /// The one rule. Until nothing more moves, each stock takes what is
+    /// The one rule. What stands to be ordered is ordered. Until nothing more moves, each stock takes what is
     /// finished for it, then each line, back to front, moves on what it
     /// carries and, where it has a place and the stock it fills is below its
     /// minimum, takes the next finished traveler whose kit is full: from the
@@ -464,6 +487,7 @@ impl Factory {
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn pull(&mut self, by: &str, free: &[(&str, usize)]) -> Vec<(String, String)> {
         let (stocks, lines) = (self.config.stocks.clone(), self.config.lines.clone());
+        self.issue();
         let rank = |t: &Traveler| (stocks.iter().position(|s| *s == t.station).unwrap_or(usize::MAX), t.position);
         loop {
             let mut moved = false;
@@ -515,6 +539,21 @@ impl Factory {
             }
         }
         claimed
+    }
+
+    // Orders what stands to be ordered. How many came is read off the travelers and is in the key, so nothing is counted twice or kept.
+    fn issue(&mut self) {
+        for Standing { kind, every, at } in self.config.standing.clone() {
+            let came = |t: &&Traveler| t.kind != kind && t.evidence.iter().any(|e| e.name == ARRIVED && e.station == at);
+            let count = self.travelers.iter().filter(came).count();
+            let key = format!("{kind}-{}", count / every);
+            let open = |t: &Traveler| t.kind == kind && self.operations(t).last().is_some_and(|op| op.at != t.station);
+            let first = self.config.latest(&kind).and_then(|r| r.operations.first()).map(|op| op.at.clone());
+            let Some(first) = first.filter(|_| count >= every && self.get(&key).is_none() && !self.travelers.iter().any(open)) else { continue };
+            if let Ok(t) = self.place(&kind, &key, &first) {
+                t.evidence.push(Evidence { station: first, ..Evidence::new(ISSUED, DONE).note(&format!("{count} came to {at}")) });
+            }
+        }
     }
 
     /// Appends evidence to the traveler `key`: from the run that holds it, or,
