@@ -348,6 +348,10 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     assert_eq!(is(&f, "b"), here("bench", State::Waiting));
     assert!(f.get("b").unwrap().parked, "b was not worked at the bench");
 
+    // Being told what else it needs answers nothing: it is still parked.
+    f.record("a", None, vec![Evidence::new(NEEDS, DONE).pointer("b")]).unwrap();
+    assert!(f.get("a").unwrap().parked);
+
     // Rejected: back to the mechanic's step, so a mechanic is given it again, and it comes to inspection again.
     f.record("a", None, vec![Evidence::new("inspect", "rejected")]).unwrap();
     assert_eq!(work(&mut f, "loop", &[("mechanic", 1)], &mut Inspected), ["a"]);

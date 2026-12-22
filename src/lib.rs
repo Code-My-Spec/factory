@@ -580,8 +580,8 @@ impl Factory {
             return Err(format!("evidence may not be named {ARRIVED}"));
         }
         let t = &mut self.travelers[i];
-        // News for a traveler that waited on some: its step is asked again.
-        t.parked = false;
+        // News for a traveler that waited on some: its step is asked again. What it needs first is no news to its step.
+        t.parked &= evidence.iter().all(|e| e.name == NEEDS);
         for mut e in evidence {
             e.station.clone_from(&t.station);
             e.run = run.map(str::to_string);
