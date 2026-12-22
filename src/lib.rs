@@ -115,15 +115,17 @@ pub struct Routing {
     pub operations: Vec<Operation>,
 }
 
-/// Work the factory orders itself: one of `kind`, each time `every` more works of other kinds have come to the stock
-/// `at`. While one of its kind is open no other is ordered.
+/// Work the factory orders itself: one of `kind`, once the evidence named `on` was `verdict` on the last `times` works
+/// it was left on, one after the other. While one of its kind is open no other is ordered, and what was said before the
+/// last one ended is not counted again.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Standing {
     pub kind: String,
-    pub every: usize,
-    pub at: String,
+    pub on: String,
+    pub verdict: String,
+    pub times: usize,
 }
 
 /// Who works hold, and by which workflow. `done` there sends the traveler back where it came from.
@@ -229,8 +231,8 @@ impl Config {
         }
         for s in &self.standing {
             let at = format!("standing order {}", s.kind);
-            if s.every == 0 || !self.stocks.contains(&s.at) {
-                return Err(format!("{at}: it is ordered every {} works at {:?}, and needs a number and a stock", s.every, s.at));
+            if s.times == 0 || s.on.is_empty() || s.verdict.is_empty() {
+                return Err(format!("{at}: it needs the evidence it is ordered on, its verdict, and how many times running"));
             }
             if self.latest(&s.kind).is_none_or(|r| r.operations.is_empty()) {
                 return Err(format!("{at}: there is no routing for its kind"));
@@ -541,17 +543,23 @@ impl Factory {
         claimed
     }
 
-    // Orders what stands to be ordered. How many came is read off the travelers and is in the key, so nothing is counted twice or kept.
+    // Orders what stands to be ordered, read off the travelers: nothing is counted or kept beside them.
     fn issue(&mut self) {
-        for Standing { kind, every, at } in self.config.standing.clone() {
-            let came = |t: &&Traveler| t.kind != kind && t.evidence.iter().any(|e| e.name == ARRIVED && e.station == at);
-            let count = self.travelers.iter().filter(came).count();
-            let key = format!("{kind}-{}", count / every);
-            let open = |t: &Traveler| t.kind == kind && self.operations(t).last().is_some_and(|op| op.at != t.station);
+        for Standing { kind, on, verdict, times } in self.config.standing.clone() {
+            let (own, others): (Vec<&Traveler>, Vec<&Traveler>) = self.travelers.iter().partition(|t| t.kind == kind);
+            let open = |t: &&Traveler| self.operations(t).last().is_some_and(|op| op.at != t.station);
+            let since = own.iter().flat_map(|t| &t.evidence).map(|e| e.at).max();
+            // A work says it once: what it said last is what it landed with.
+            let mut said: Vec<&Evidence> = others.iter().filter_map(|t| t.evidence.iter().rev().find(|e| e.name == on)).filter(|e| since.is_none_or(|since| e.at > since)).collect();
+            said.sort_by_key(|e| std::cmp::Reverse(e.at));
+            let running = said.iter().take(times).filter(|e| e.verdict == verdict).count();
+            let Some(last) = said.first().filter(|_| running == times && !own.iter().any(open)) else { continue };
+            let why = if last.note.is_empty() { format!("{on} was {verdict} {times} times running") } else { last.note.clone() };
+            let key = format!("{kind}-{}", own.len() + 1);
             let first = self.config.latest(&kind).and_then(|r| r.operations.first()).map(|op| op.at.clone());
-            let Some(first) = first.filter(|_| count >= every && self.get(&key).is_none() && !self.travelers.iter().any(open)) else { continue };
-            if let Ok(t) = self.place(&kind, &key, &first) {
-                t.evidence.push(Evidence { station: first, ..Evidence::new(ISSUED, DONE).note(&format!("{count} came to {at}")) });
+            if let Some(Ok(t)) = first.map(|first| self.place(&kind, &key, &first)) {
+                t.note = Some(why.clone());
+                t.evidence.push(Evidence { station: t.station.clone(), ..Evidence::new(ISSUED, DONE).note(&why) });
             }
         }
     }

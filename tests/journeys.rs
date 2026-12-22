@@ -538,49 +538,56 @@ fn work_under_way_goes_from_line_to_line_whatever_the_stock_ahead_holds() {
 }
 
 #[test]
-fn a_standing_order_is_issued_each_time_enough_work_has_come_to_a_stock() {
-    let make = || workflow("make", vec![Step { name: "make".into(), ..Step::default() }]);
+fn a_standing_order_is_issued_when_the_same_evidence_has_come_out_the_same_way_so_many_times_running() {
     let config = Config {
         stocks: vec!["ready".into(), "done".into()],
         lines: vec![line("build", 1, vec![station("make", "dev")])],
         workers: vec![worker("dev", false)],
-        workflows: vec![make()],
+        workflows: vec![workflow("make", vec![Step { name: "make".into(), ..Step::default() }])],
         routings: vec![
             routing("order", 1, vec![op("ready", None), op("make", Some("make")), op("done", None)]),
             routing("oil", 1, vec![op("ready", None), op("make", Some("make")), op("done", None)]),
         ],
-        standing: vec![Standing { kind: "oil".into(), every: 3, at: "done".into() }],
+        standing: vec![Standing { kind: "oil".into(), on: "noise".into(), verdict: "over".into(), times: 2 }],
         ..Config::default()
     };
     let mut f = Factory::new(config.clone()).unwrap();
     let oils = |f: &Factory| f.travelers.iter().filter(|t| t.kind == "oil").map(|t| t.key.clone()).collect::<Vec<_>>();
-    let land = |f: &mut Factory, n: usize| {
-        for _ in 0..n {
-            let key = format!("o{}", f.travelers.len());
-            f.place("order", &key, "done").unwrap();
-        }
+    let mut clock = 0;
+    // One more work is done, and says how loud the machine was. The engine has no clock: its holder stamps.
+    let mut heard = |f: &mut Factory, verdict: &str| {
+        clock += 1;
+        let key = format!("o{clock}");
+        f.place("order", &key, "done").unwrap();
+        f.record(&key, None, vec![Evidence { at: clock, ..Evidence::new("noise", verdict).note("squeaks at the hinge") }]).unwrap();
+        f.pull("loop", &[]);
+        clock
     };
-    land(&mut f, 2);
-    f.pull("loop", &[]);
-    assert!(oils(&f).is_empty());
-    land(&mut f, 1);
-    f.pull("loop", &[]);
-    f.pull("loop", &[]);
+    // One loud day is no trend.
+    for verdict in ["over", "ok", "over"] {
+        heard(&mut f, verdict);
+        assert!(oils(&f).is_empty());
+    }
+    heard(&mut f, "over");
     assert_eq!(oils(&f), ["oil-1"]);
-    assert!(f.get("oil-1").unwrap().has(ISSUED));
+    let oil = f.get("oil-1").unwrap();
+    assert!(oil.has(ISSUED) && oil.note.as_deref() == Some("squeaks at the hinge"), "{oil:?}");
 
-    // Two more turns come round while it is open, and no other is ordered. Done, it counts for none itself.
-    land(&mut f, 7);
-    f.pull("loop", &[]);
+    // Still loud while it is open: no other is ordered. Once it is done, what was said before its end is not counted.
+    heard(&mut f, "over");
+    let now = heard(&mut f, "over");
     assert_eq!(oils(&f), ["oil-1"]);
     let (key, run) = claim(&mut f, "loop", "dev");
-    say(&mut f, &key, &run, "make", DONE);
+    f.record(&key, Some(&run), vec![Evidence { at: now, ..Evidence::new("make", DONE) }]).unwrap();
     f.pull("loop", &[]);
     f.pull("loop", &[]);
-    assert_eq!(oils(&f), ["oil-1", "oil-3"]);
     assert_eq!(is(&f, "oil-1"), here("done", State::Finished));
+    heard(&mut f, "over");
+    assert_eq!(oils(&f), ["oil-1"]);
+    heard(&mut f, "over");
+    assert_eq!(oils(&f), ["oil-1", "oil-2"]);
 
-    for wrong in [Standing { every: 0, ..config.standing[0].clone() }, Standing { at: "make".into(), ..config.standing[0].clone() }, Standing { kind: "paint".into(), ..config.standing[0].clone() }] {
+    for wrong in [Standing { times: 0, ..config.standing[0].clone() }, Standing { on: String::new(), ..config.standing[0].clone() }, Standing { kind: "paint".into(), ..config.standing[0].clone() }] {
         assert!(Config { standing: vec![wrong], ..config.clone() }.validate().unwrap_err().contains("standing order"));
     }
 }

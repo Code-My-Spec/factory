@@ -1011,7 +1011,7 @@ mod tests {
     fn an_order_the_plant_issued_is_held_like_any_other_and_one_stopped_is_not_issued_again() {
         let config = r#"{"stocks": ["ready", "done"], "lines": [{"name": "shop", "count": 1, "stations": [{"name": "bench", "worker": "dev"}]}], "workers": [{"name": "dev"}],
             "workflows": [{"name": "oil", "steps": [{"name": "oil", "actor": "dev"}]}], "routings": [{"kind": "bike", "operations": [{"at": "ready"}, {"at": "done"}]},
-            {"kind": "oil", "operations": [{"at": "ready"}, {"at": "bench", "run": "oil"}, {"at": "done"}]}], "standing": [{"kind": "oil", "every": 1, "at": "done"}]}"#;
+            {"kind": "oil", "operations": [{"at": "ready"}, {"at": "bench", "run": "oil"}, {"at": "done"}]}], "standing": [{"kind": "oil", "on": "noise", "verdict": "over", "times": 1}]}"#;
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE travelers (key TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE orders (key TEXT PRIMARY KEY);").unwrap();
         let (up, heard) = mpsc::channel();
@@ -1036,6 +1036,7 @@ mod tests {
             app.keep(&before).unwrap();
         };
         app.factory.place("bike", "b", "done").unwrap();
+        app.factory.record("b", None, vec![Evidence::new("noise", "over")]).unwrap();
         pull(&mut app);
         assert_eq!(app.asking().unwrap()["holding"], json!(["oil-1"]));
         assert!(heard.try_iter().any(|e| e["traveler"]["key"] == "oil-1" && e["traveler"]["evidence"].as_array().unwrap().iter().any(|e| e["name"] == "issued")));
