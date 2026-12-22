@@ -670,11 +670,12 @@ impl Factory {
         (t.state == State::Finished && self.ready(t, next)).then(|| next.at.clone())
     }
 
-    // Whether the stock that traveler `i` would be made for is short of it, or someone pulled it in.
+    // Whether the stock that traveler `i` would be made for is short of it, or someone pulled it in. It is asked of
+    // what rests in a stock: work under way goes on, from line to line too.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn wanted(&self, i: usize) -> bool {
         let t = &self.travelers[i];
-        let ahead = self.operations(t).iter().skip_while(|op| op.at != t.station).skip(1).find(|op| self.config.stocks.contains(&op.at));
+        let ahead = self.operations(t).iter().skip_while(|op| op.at != t.station || !self.config.stocks.contains(&op.at)).skip(1).find(|op| self.config.stocks.contains(&op.at));
         let Some((stock, minimum)) = ahead.and_then(|op| self.config.minimum.get_key_value(&op.at)) else { return true };
         t.has(PULLED) || self.travelers.iter().filter(|t| self.supplies(t, stock)).count() < *minimum
     }

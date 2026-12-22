@@ -480,3 +480,25 @@ fn a_line_works_only_to_keep_the_stock_it_fills_at_its_minimum() {
     config.minimum = [("done".to_string(), 2)].into();
     assert!(config.validate().unwrap_err().contains("minimum done"));
 }
+
+#[test]
+fn work_under_way_goes_from_line_to_line_whatever_the_stock_ahead_holds() {
+    let step = |name: &str| workflow(name, vec![Step { name: name.into(), ..Step::default() }]);
+    let config = Config {
+        stocks: vec!["backlog".into(), "ready".into(), "done".into()],
+        minimum: [("ready".to_string(), 1)].into(),
+        lines: vec![line("specify", 1, vec![station("write", "pm")]), line("plan", 1, vec![station("plan", "architect")])],
+        workers: vec![worker("pm", false), worker("architect", false)],
+        workflows: vec![step("write"), step("plan")],
+        routings: vec![routing("story", 1, vec![op("backlog", None), op("write", Some("write")), op("plan", Some("plan")), op("ready", None), op("done", None)])],
+        hold: Hold::default(),
+    };
+    let mut f = Factory::new(config).unwrap();
+    f.place("story", "a", "backlog").unwrap();
+    f.place("story", "b", "backlog").unwrap();
+    let (key, run) = claim(&mut f, "loop", "pm");
+    say(&mut f, &key, &run, "write", DONE);
+    // It is itself the one the stock is waiting for: it is not held back on the line, and no other is begun.
+    assert_eq!(claim(&mut f, "loop", "architect").0, "a");
+    assert!(f.pull("loop", &[("pm", 1)]).is_empty());
+}
