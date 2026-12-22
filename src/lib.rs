@@ -431,12 +431,12 @@ impl Factory {
         let mut factory = Factory { config, travelers, runs: runs.unwrap_or(0) };
         // Seen live: a line lost the step a work was parked at, and the work waited there for good.
         let moved: Vec<String> = factory.travelers.iter().filter(|t| t.parked && factory.at(t) != At::Step(t.waits_at.clone())).map(|t| t.key.clone()).collect();
+        for t in factory.travelers.iter_mut().filter(|t| moved.contains(&t.key)) {
+            t.parked = false;
+        }
+        // The steps it lost may have been all that was left of its workflow.
         for i in 0..factory.travelers.len() {
-            if factory.travelers.get(i).is_some_and(|t| moved.contains(&t.key)) {
-                if let Some(t) = factory.travelers.get_mut(i) {
-                    t.parked = false;
-                }
-                // The step it lost may have been its last.
+            if factory.travelers.get(i).is_some_and(|t| t.state == State::Waiting) {
                 factory.settle(i);
             }
         }
@@ -588,6 +588,8 @@ impl Factory {
         let t = &mut self.travelers[i];
         t.state = State::Waiting;
         t.run = None;
+        // The line may have changed under the run, and nothing be left of its workflow.
+        self.settle(i);
         Ok(())
     }
 

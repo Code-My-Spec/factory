@@ -405,8 +405,23 @@ fn a_work_parked_at_a_step_the_line_lost_is_worked_again_when_the_factory_starts
     for workflow in &mut line.workflows {
         workflow.steps.retain(|step| step.name != "inspect");
     }
-    let f = Factory::load(line, f.travelers).unwrap();
+    let f = Factory::load(line.clone(), f.travelers).unwrap();
     assert!(!f.get("a").unwrap().parked);
+    // It was the last step, so the work is finished where it is, and goes on.
+    assert_eq!(is(&f, "a"), here("bench", State::Finished));
+
+    // So is one sent back by the step the line lost, and one whose run is let go after the line changed.
+    let mut f = Factory::new(shop()).unwrap();
+    f.place("repair", "a", "bench").unwrap();
+    let (_, run) = claim(&mut f, "loop", "mechanic");
+    f.record("a", Some(&run), vec![Evidence::new("cut", DONE), Evidence::new("measurements", DONE), Evidence::new("measure", DONE)]).unwrap();
+    let mut held = Factory::load(line.clone(), f.travelers.clone()).unwrap();
+    held.release("a", &run).unwrap();
+    assert_eq!(is(&held, "a"), here("bench", State::Finished));
+    f.record("a", Some(&run), vec![Evidence::new("inspect", "rejected")]).unwrap();
+    f.release("a", &run).unwrap();
+    assert_eq!(is(&f, "a"), here("bench", State::Waiting));
+    assert_eq!(is(&Factory::load(line, f.travelers).unwrap(), "a"), here("bench", State::Finished));
 }
 
 #[test]
