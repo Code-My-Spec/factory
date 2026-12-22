@@ -1,6 +1,6 @@
 {
   "stocks": ["orders", "packed"],
-  "stations": [{"name": "bench", "worker": "mechanic"}],
+  "lines": [{"name": "workshop", "stations": [{"name": "bench", "worker": "mechanic"}]}],
   "workers": [{"name": "mechanic"}, {"name": "foreman"}],
   "workflows": [
     {"name": "make", "steps": [

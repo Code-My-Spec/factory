@@ -189,7 +189,7 @@ fn page(all: &[Journey], n: usize, f: &Factory, msg: &str) -> String {
     h += "<div class=\"board\">";
     let hold = Station { name: HOLD.into(), worker: f.config.hold.worker.clone().unwrap_or_default(), ..Default::default() };
     let stocks = f.config.stocks.iter().map(|name| (name, "stock".to_string()));
-    for (name, says) in stocks.chain(f.config.stations.iter().chain([&hold]).map(|s| (&s.name, about(f, s)))) {
+    for (name, says) in stocks.chain(f.config.stations().chain([&hold]).map(|s| (&s.name, about(f, s)))) {
         h += &format!("<section class=\"col\"><h2>{}</h2><small>{}</small>", esc(name), esc(&says));
         let mut here: Vec<&Traveler> = f.travelers.iter().filter(|t| t.station == *name).collect();
         here.sort_by_key(|t| t.position);
@@ -222,10 +222,15 @@ fn says(op: &Operation) -> String {
     says
 }
 
-// What a station is, in a line: its worker and its room.
+// What a station is, in a line: its line, its worker and its room.
 fn about(f: &Factory, s: &Station) -> String {
     let person = f.config.workers.iter().any(|w| w.name == s.worker && w.person);
-    let mut says = vec![format!("{} ({})", s.worker, if person { "person" } else { "agent" })];
+    let mut says = match f.config.lines.iter().find(|l| l.stations.iter().any(|x| x.name == s.name)) {
+        Some(line) if line.count > 0 => vec![format!("{} line × {}", line.name, line.count)],
+        Some(line) => vec![format!("{} line", line.name)],
+        None => vec!["off every line".into()],
+    };
+    says.push(format!("{} ({})", s.worker, if person { "person" } else { "agent" }));
     match s.buffer {
         Buffer::Size(size) => says.push(format!("buffer {size}")),
         Buffer::All => says.push("takes all, one run".into()),

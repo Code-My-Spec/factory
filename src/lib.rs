@@ -1,5 +1,5 @@
 //! A software factory, modelled on a shop floor: a workpiece follows a routing
-//! through stations, resting in stock between them, and carries a traveler.
+//! through lines of stations, rests in stock between them, and carries a traveler.
 //!
 //! The workpiece itself (the ticket, the wheel, the post) lives outside. The
 //! traveler is the one thing kept: where the workpiece is, which run holds it,
@@ -109,6 +109,19 @@ pub struct Station {
     pub buffer: Buffer,
 }
 
+/// Stations a work goes through without being set down. A work holds its place
+/// on the line until it leaves it, also while it waits: to let the line go on,
+/// end it there and let the next line take from a stock.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "json", serde(default))]
+pub struct Line {
+    pub name: String,
+    /// How many of this line there are, each carrying one work: its throughput. 0 is no limit.
+    pub count: usize,
+    pub stations: Vec<Station>,
+}
+
 /// Evidence that must exist before a traveler is taken on at an operation.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -161,10 +174,10 @@ pub struct Hold {
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "json", serde(default))]
 pub struct Config {
-    /// Where finished work rests until a station has room for it, in the
-    /// factory's order. A station two stocks feed takes from the one named first.
+    /// Where finished work rests until a line has room for it, in the
+    /// factory's order. A line two stocks feed takes from the one named first.
     pub stocks: Vec<String>,
-    pub stations: Vec<Station>,
+    pub lines: Vec<Line>,
     pub workers: Vec<Worker>,
     pub workflows: Vec<Workflow>,
     pub routings: Vec<Routing>,
@@ -175,7 +188,7 @@ impl Config {
     /// Refuses a configuration that names something it does not have, saying where.
     pub fn validate(&self) -> Result<(), String> {
         let worker = |name: &String| self.workers.iter().any(|w| &w.name == name);
-        let names: Vec<&String> = self.stocks.iter().chain(self.stations.iter().map(|s| &s.name)).collect();
+        let names: Vec<&String> = self.stocks.iter().chain(self.stations().map(|s| &s.name)).collect();
         for (i, name) in names.iter().enumerate() {
             if *name == HOLD {
                 return Err("station hold: every factory has its own hold".into());
@@ -184,7 +197,7 @@ impl Config {
                 return Err(format!("station {name}: named twice"));
             }
         }
-        if let Some(s) = self.stations.iter().find(|s| !worker(&s.worker)) {
+        if let Some(s) = self.stations().find(|s| !worker(&s.worker)) {
             return Err(format!("station {}: its worker {:?} is not a worker of the factory", s.name, s.worker));
         }
         for w in &self.workflows {
@@ -236,8 +249,17 @@ impl Config {
         Ok(())
     }
 
+    /// Every station, line after line.
+    pub fn stations(&self) -> impl Iterator<Item = &Station> {
+        self.lines.iter().flat_map(|l| &l.stations)
+    }
+
     pub fn station(&self, name: &str) -> Option<&Station> {
-        self.stations.iter().find(|s| s.name == name)
+        self.stations().find(|s| s.name == name)
+    }
+
+    fn line(&self, station: &str) -> Option<&Line> {
+        self.lines.iter().find(|l| l.stations.iter().any(|s| s.name == station))
     }
 
     // Whether `name` is somewhere a traveler can be sent: a station or a stock.
@@ -397,8 +419,14 @@ impl Factory {
         let mut factory = Factory { config, travelers, runs: runs.unwrap_or(0) };
         // Seen live: a line lost the step a work was parked at, and the work waited there for good.
         let moved: Vec<String> = factory.travelers.iter().filter(|t| t.parked && factory.at(t) != At::Step(t.waits_at.clone())).map(|t| t.key.clone()).collect();
-        for t in factory.travelers.iter_mut().filter(|t| moved.contains(&t.key)) {
-            t.parked = false;
+        for i in 0..factory.travelers.len() {
+            if factory.travelers.get(i).is_some_and(|t| moved.contains(&t.key)) {
+                if let Some(t) = factory.travelers.get_mut(i) {
+                    t.parked = false;
+                }
+                // The step it lost may have been its last.
+                factory.settle(i);
+            }
         }
         Ok(factory)
     }
@@ -447,24 +475,37 @@ impl Factory {
     }
 
     /// The one rule. Until nothing more moves, each stock takes what is
-    /// finished for it, then each station with room, back to front, takes the
-    /// finished travelers whose routing names it next: from the stock named
-    /// first, lowest position first. Then each free worker claims the lowest-position waiting
+    /// finished for it, then each line, back to front, moves on what it
+    /// carries and, where it has a place, takes the finished travelers whose
+    /// routing names it next: from the stock named first, lowest position first. Then each free worker claims the lowest-position waiting
     /// travelers at its stations. Gives each claimed key with its run.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     pub fn pull(&mut self, by: &str, free: &[(&str, usize)], hooks: &dyn Hooks) -> Vec<(String, String)> {
         let parts = self.parts(hooks);
-        let places: Vec<String> = self.config.stocks.iter().chain(self.config.stations.iter().rev().map(|s| &s.name)).cloned().collect();
-        let stocks = self.config.stocks.clone();
+        let (stocks, lines) = (self.config.stocks.clone(), self.config.lines.clone());
         let rank = |t: &Traveler| (stocks.iter().position(|s| *s == t.station).unwrap_or(usize::MAX), t.position);
         loop {
             let mut moved = false;
-            for station in &places {
-                let mut feed: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.feeds(i, station, &parts)).collect();
-                feed.sort_by_key(|&i| rank(&self.travelers[i]));
-                for i in feed.into_iter().take(self.room(station, free)) {
-                    self.move_to(i, station, "", "");
-                    moved = true;
+            for stock in &stocks {
+                for i in 0..self.travelers.len() {
+                    if self.next(i, &parts).as_ref() == Some(stock) {
+                        self.move_to(i, stock, "", "");
+                        moved = true;
+                    }
+                }
+            }
+            for line in lines.iter().rev() {
+                let on = |station: &str| line.stations.iter().position(|s| s.name == station);
+                // What the line carries goes before what would come onto it, the furthest along first.
+                let mut feed: Vec<(usize, String)> = (0..self.travelers.len()).filter_map(|i| Some((i, self.next(i, &parts)?))).filter(|(_, to)| on(to).is_some()).collect();
+                feed.sort_by_key(|&(i, _)| (std::cmp::Reverse(on(&self.travelers[i].station)), rank(&self.travelers[i])));
+                for (i, to) in feed {
+                    if self.room(&to, free) > 0 && (on(&self.travelers[i].station).is_some() || self.admits(line, &to)) {
+                        // Why it was sent back to stock goes with it onto the line.
+                        let sent = self.travelers[i].evidence.last().filter(|e| e.name == ARRIVED).cloned().unwrap_or_default();
+                        self.move_to(i, &to, &sent.verdict, &sent.note);
+                        moved = true;
+                    }
                 }
             }
             if !moved {
@@ -481,7 +522,7 @@ impl Factory {
                 let station = self.travelers[i].station.clone();
                 let run = match batches.iter().find(|(s, _)| *s == station) {
                     Some((_, run)) => run.clone(),
-                    None if left == 0 => continue,
+                    None if left == 0 || !self.config.line(&station).is_some_and(|line| line.count == 0 || self.carries(line, true) < line.count) && station != HOLD => continue,
                     None => {
                         left -= 1;
                         self.runs += 1;
@@ -694,13 +735,13 @@ impl Factory {
         })
     }
 
-    // Whether traveler `i` is `station`'s to take: finished, with `station` the next operation of its routing.
+    // Where finished traveler `i` is to go next, once what that operation demands exists.
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
-    fn feeds(&self, i: usize, station: &str, parts: &BTreeMap<String, Vec<String>>) -> bool {
+    fn next(&self, i: usize, parts: &BTreeMap<String, Vec<String>>) -> Option<String> {
         let t = &self.travelers[i];
         let ops = self.operations(t);
-        let next = ops.iter().position(|o| o.at == t.station).and_then(|at| ops.get(at + 1));
-        t.state == State::Finished && next.is_some_and(|op| op.at == station && self.ready(t, op, parts))
+        let next = ops.iter().position(|o| o.at == t.station).and_then(|at| ops.get(at + 1))?;
+        (t.state == State::Finished && self.ready(t, next, parts)).then(|| next.at.clone())
     }
 
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
@@ -715,9 +756,26 @@ impl Factory {
         }
     }
 
+    // How many works are on `line`, or only those being worked. One at the end of its routing has left it, and what
+    // a station takes as one run is one work.
+    fn carries(&self, line: &Line, worked: bool) -> usize {
+        let last = |t: &Traveler| t.state == State::Finished && self.operations(t).last().is_some_and(|op| op.at == t.station);
+        let here = |s: &Station| self.travelers.iter().filter(|t| t.station == s.name && !last(t) && (!worked || t.state == State::Working)).map(|t| &t.run).collect::<Vec<_>>();
+        let count = |s: &Station| match s.buffer {
+            Buffer::All => here(s).into_iter().collect::<std::collections::BTreeSet<_>>().len(),
+            _ => here(s).len(),
+        };
+        line.stations.iter().map(count).sum()
+    }
+
+    // Whether a work may come onto `line` at `station`: there is a free place, or a run still waiting there to join.
+    fn admits(&self, line: &Line, station: &str) -> bool {
+        let joins = self.config.station(station).is_some_and(|s| s.buffer == Buffer::All) && self.travelers.iter().any(|t| t.station == station && t.state == State::Waiting);
+        line.count == 0 || joins || self.carries(line, false) < line.count
+    }
+
     fn room(&self, station: &str, free: &[(&str, usize)]) -> usize {
-        // A stock takes whatever is finished for it.
-        let Some(s) = self.config.station(station) else { return usize::MAX };
+        let Some(s) = self.config.station(station) else { return 0 };
         // One parked waits on someone outside, not on a worker: it takes no worker's place.
         let here = |waiting: bool| self.travelers.iter().filter(|t| t.station == s.name && (!waiting || (t.state == State::Waiting && !t.parked))).count();
         match s.buffer {

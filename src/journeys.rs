@@ -1,7 +1,7 @@
 //! The nine journeys that spec the factory, each with the factory it starts
 //! from. The tests walk them; the page lets a person walk them by hand.
 
-use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
+use crate::{BTreeMap, Buffer, Config, Demand, Evidence, Factory, Hold, Hooks, Line, Operation, Routing, Station, Step, Traveler, Worker, Workflow, DONE};
 
 pub struct Journey {
     pub title: &'static str,
@@ -10,8 +10,8 @@ pub struct Journey {
     pub start: fn() -> Factory,
 }
 
-const JIRA: &str = "A ticket board: bugs and backlog are stock, then doing, review (1), and done, a stock. Doing takes bugs before the backlog. Hold is worked by the lead.";
-const SHOP: &str = "A bicycle workshop. Orders is stock, then sorting, drawing, and the bench (cut, measure, inspect; leaves measurements). Packed and shipped are stock. Wheels, repairs and bikes each have a routing.";
+const JIRA: &str = "A ticket board: bugs and backlog are stock, then two build lines (doing), one review line, and done, a stock. The build lines take bugs before the backlog. Hold is worked by the lead.";
+const SHOP: &str = "A bicycle workshop. Orders is stock, then the office (sorting, drawing) and the workshop: the bench (cut, measure, inspect; leaves measurements). Packed and shipped are stock. Wheels, repairs and bikes each have a routing.";
 
 #[expect(clippy::too_many_lines, reason = "one literal per journey")]
 #[expect(clippy::unwrap_used, reason = "fixtures: a broken fixture should fail loudly")]
@@ -64,11 +64,12 @@ pub fn journeys() -> Vec<Journey> {
             },
         },
         Journey {
-            title: "Stock is put in order, and bugs go first",
+            title: "Stock is put in order, bugs go first, and there are two build lines",
             on: JIRA,
             steps: &[
                 "Move c to the top. Pull with dev free 1: c is claimed first.",
                 "Place a bug x in bugs. Pull with dev free 1: x is claimed before the backlog, though it came last.",
+                "Pull with dev free 1 again: both build lines are taken, so nothing is. Finish c, and the next one is.",
                 "Place a at done by hand. Place is the one call that names a station.",
             ],
             start: || with(jira(), "ticket", "backlog", &["a", "b", "c"]),
@@ -156,7 +157,7 @@ fn with(config: Config, kind: &str, stock: &str, keys: &[&str]) -> Factory {
 pub fn jira() -> Config {
     Config {
         stocks: vec!["bugs".into(), "backlog".into(), "done".into()],
-        stations: vec![station("doing", "dev", Buffer::None), station("review", "reviewer", Buffer::Size(1))],
+        lines: vec![line("build", 2, vec![station("doing", "dev", Buffer::None)]), line("review", 1, vec![station("review", "reviewer", Buffer::None)])],
         workers: vec![worker("dev", false), worker("reviewer", true), worker("lead", true)],
         workflows: vec![
             workflow("build", vec![step("work", "dev", &[])]),
@@ -187,7 +188,10 @@ pub fn shop() -> Config {
     let shipped = || Operation { produces: vec!["delivered".into()], ..op("shipped", None) };
     Config {
         stocks: vec!["orders".into(), "packed".into(), "shipped".into()],
-        stations: vec![station("sorting", "planner", Buffer::All), station("drawing", "planner", Buffer::None), station("bench", "mechanic", Buffer::None)],
+        lines: vec![
+            line("office", 0, vec![station("sorting", "planner", Buffer::All), station("drawing", "planner", Buffer::None)]),
+            line("workshop", 0, vec![station("bench", "mechanic", Buffer::None)]),
+        ],
         workers: vec![worker("planner", false), worker("mechanic", false), worker("foreman", false)],
         workflows: vec![
             workflow("sort", vec![step("sort", "planner", &[])]),
@@ -239,6 +243,10 @@ pub fn shop_v2() -> Config {
     repair.operations.remove(1);
     config.routings.push(repair);
     config
+}
+
+pub fn line(name: &str, count: usize, stations: Vec<Station>) -> Line {
+    Line { name: name.into(), count, stations }
 }
 
 pub fn station(name: &str, worker: &str, buffer: Buffer) -> Station {

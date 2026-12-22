@@ -141,24 +141,31 @@ fn journey_4_two_kinds_two_routings() {
 }
 
 #[test]
-fn journey_5_stock_is_put_in_order_and_bugs_go_first() {
+fn journey_5_stock_is_put_in_order_bugs_go_first_and_two_lines_build() {
     let mut f = start(5);
     f.reorder(&["c", "nobody", "a", "b"]);
     assert_eq!(at(&f, "backlog"), ["c", "a", "b"]);
-    assert_eq!(claim(&mut f, "loop", "dev").0, "c");
+    let (key, run) = claim(&mut f, "loop", "dev");
+    assert_eq!(key, "c");
 
     // A bug came last, and is taken before the backlog, which keeps its order.
     f.place("bug", "x", "bugs").unwrap();
     assert_eq!(claim(&mut f, "loop", "dev").0, "x");
     assert_eq!(at(&f, "backlog"), ["a", "b"]);
 
+    // Two lines build, so two are built, however many devs are free. One leaves for review, and the next comes on.
+    assert!(f.pull("loop", &[("dev", 5)], &Outside).is_empty());
+    say(&mut f, "c", &run, "work", DONE);
+    let got = f.pull("loop", &[("dev", 5), ("reviewer", 1)], &Outside);
+    assert_eq!(got.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+
     // Nothing is worked in a stock, so no routing may run a workflow there.
     let mut config = jira();
     config.routings[0].operations[0].run = Some("build".into());
     assert!(config.validate().unwrap_err().contains("backlog, which is a stock"));
 
-    f.place("ticket", "a", "done").unwrap();
-    assert_eq!(is(&f, "a"), here("done", State::Finished));
+    f.place("ticket", "b", "done").unwrap();
+    assert_eq!(is(&f, "b"), here("done", State::Finished));
     assert!(f.place("ticket", "a", "nowhere").is_err());
     assert!(f.place("poem", "p", "backlog").is_err());
 }
@@ -349,6 +356,40 @@ fn word_from_outside_ends_a_workflow_no_worker_is_in() {
     // Approved: the workflow is over with no worker in it, and the repair is finished where it is.
     f.record("a", None, vec![Evidence::new("inspect", DONE)]).unwrap();
     assert_eq!(is(&f, "a"), here("bench", State::Finished));
+}
+
+#[test]
+fn a_work_holds_its_line_while_it_waits_and_what_a_station_takes_as_one_run_is_one_work() {
+    let mut config = shop();
+    for line in &mut config.lines {
+        line.count = 1;
+    }
+    let mut f = Factory::new(config).unwrap();
+    for key in ["a", "b"] {
+        f.place("repair", key, "orders").unwrap();
+    }
+    // One office line sorts both, as one run.
+    let all: &[(&str, usize)] = &[("planner", 5), ("mechanic", 5)];
+    assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["a", "b"]);
+    // a waits at the bench on an inspector from outside. The one workshop line is its own until that is said.
+    assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["a"]);
+    assert!(work(&mut f, "loop", all, &mut Inspected).is_empty());
+    assert_eq!(is(&f, "b"), here("sorting", State::Finished));
+    f.record("a", None, vec![Evidence::new("inspect", DONE)]).unwrap();
+    assert_eq!(work(&mut f, "loop", all, &mut Inspected), ["b"]);
+}
+
+#[test]
+fn a_station_with_a_buffer_takes_that_many_with_no_worker_free() {
+    let mut config = shop();
+    config.lines[1].stations[0].buffer = Buffer::Size(2);
+    let mut f = Factory::new(config).unwrap();
+    for key in ["a", "b", "c"] {
+        f.place("repair", key, "sorting").unwrap();
+    }
+    work(&mut f, "loop", &[("planner", 1)], &mut Outside);
+    assert!(f.pull("loop", &[], &Outside).is_empty());
+    assert_eq!(at(&f, "bench"), ["a", "b"]);
 }
 
 #[test]

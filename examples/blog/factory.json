@@ -1,8 +1,8 @@
 {
   "stocks": ["ideas", "ready"],
-  "stations": [
-    {"name": "write", "worker": "writer"},
-    {"name": "approve", "worker": "editor"}
+  "lines": [
+    {"name": "write", "count": 1, "stations": [{"name": "write", "worker": "writer"}]},
+    {"name": "edit", "count": 1, "stations": [{"name": "approve", "worker": "editor"}]}
   ],
   "workers": [{"name": "writer"}, {"name": "editor"}],
   "workflows": [

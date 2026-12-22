@@ -5,7 +5,7 @@
 //!                 [--name plant] [--orders <ws url> --topic <topic>]
 //!                 [--state-dir ~/.factory] [--auth-header authorization]
 //!   harness sign-in <url> [--state-dir ~/.factory]
-//!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] --free mechanic=2 ...
+//!   harness work  [--url <http://127.0.0.1:7879>] [--name loop] [--server <url>] [--state-dir ~/.factory] [--free mechanic=2 ...]
 //!
 //! `serve` is the factory: one per project, beside the repository. `work` is a
 //! loop that asks it for work and runs the steps.
@@ -14,8 +14,11 @@
 //! own line and its own name. With `--orders` a plant joins a Phoenix channel
 //! (`--topic`) on the server that keeps the order book, so that no two plants
 //! take the same order. It takes every order it can make: what is worked is
-//! limited by the free workers, and the rest waits in stock. Its port is
-//! written to `<db>.port`.
+//! limited by how many of each line there are, and the rest waits in stock.
+//! Its port is written to `<db>.port`.
+//!
+//! `work` with no `--free` is every worker of the factory, as many as its lines
+//! have places for. `--free` names the workers this loop is, and how many.
 //!
 //! On the channel the plant pushes `take` with what it holds, what it has
 //! finished and that it wants another order, each time any of those change;
@@ -65,15 +68,19 @@ struct Settings {
     events: Vec<String>,
 }
 
-/// Reads the config file. One written when stations sat on `lines` still opens: a station with no worker
-/// there is a stock.
+/// Reads the config file. One written before there were `stocks` still opens: a station with no worker on one
+/// of its lines is a stock.
 fn settings(text: &str) -> Result<Settings, serde_json::Error> {
     let mut config: Value = serde_json::from_str(text)?;
-    if let Some(Value::Array(lines)) = config.as_object_mut().and_then(|c| c.remove("lines")) {
-        let stations = lines.into_iter().flat_map(|mut line| line["stations"].as_array_mut().map(std::mem::take).unwrap_or_default());
-        let (worked, stocks): (Vec<Value>, Vec<Value>) = stations.partition(|s| s["worker"].is_string());
-        config["stations"] = json!(worked);
-        config["stocks"] = stocks.iter().map(|s| s["name"].clone()).collect();
+    if config["stocks"].is_null() {
+        let mut stocks = vec![];
+        for line in config["lines"].as_array_mut().into_iter().flatten() {
+            let stations = line["stations"].as_array_mut().map(std::mem::take).unwrap_or_default();
+            let (worked, rest): (Vec<Value>, Vec<Value>) = stations.into_iter().partition(|s| s["worker"].is_string());
+            line["stations"] = json!(worked);
+            stocks.extend(rest.into_iter().map(|s| s["name"].clone()));
+        }
+        config["stocks"] = json!(stocks);
     }
     serde_json::from_value(config)
 }
@@ -748,6 +755,13 @@ fn post(url: &str, body: Value) -> Result<Value, String> {
     }
 }
 
+/// Every worker, as many as the lines it works on have places for; one of each that is on none, or on a line
+/// with no limit.
+fn hands(config: &Config) -> BTreeMap<String, usize> {
+    let places = |name: &str| config.lines.iter().filter(|line| line.stations.iter().any(|s| s.worker == name)).map(|line| line.count).sum::<usize>();
+    config.workers.iter().map(|worker| (worker.name.clone(), places(&worker.name).max(1))).collect()
+}
+
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), String> {
     let config: Value = ureq::get(&format!("{url}/config")).call().map_err(|e| format!("{url}: {e}"))?.into_json().map_err(|e| e.to_string())?;
@@ -755,6 +769,8 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
     if hooks.perform.is_empty() {
         return Err("the factory has no perform command, so there is nothing a loop can do".into());
     }
+    let factory: Config = serde_json::from_value(config["factory"].clone()).map_err(|e| format!("{url}/config: {e}"))?;
+    let free = if free.is_empty() { hands(&factory) } else { free.clone() };
     // How many travelers this loop is working, by the worker they were claimed for.
     let busy = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     // The runs this process is working, said at each pull.
@@ -773,11 +789,10 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>) -> Result<(), Str
                 for claim in claimed.as_array().cloned().unwrap_or_default() {
                     let station = claim["traveler"]["station"].as_str().unwrap_or_default();
                     let worker = match station {
-                        HOLD => config["factory"]["hold"]["worker"].as_str(),
-                        _ => config["factory"]["stations"].as_array().into_iter().flatten().find(|s| s["name"] == station).and_then(|s| s["worker"].as_str()),
+                        HOLD => factory.hold.worker.clone(),
+                        _ => factory.station(station).map(|s| s.worker.clone()),
                     }
-                    .unwrap_or_default()
-                    .to_string();
+                    .unwrap_or_default();
                     *busy.lock().unwrap_or_else(PoisonError::into_inner).entry(worker.clone()).or_default() += 1;
                     let run = claim["traveler"]["run"].clone();
                     working.lock().unwrap_or_else(PoisonError::into_inner).push(run.clone());
@@ -933,6 +948,15 @@ mod tests {
         factory.validate().unwrap();
         assert_eq!(factory.stocks, ["measured"]);
         assert_eq!(factory.station("write").unwrap().buffer, factory::Buffer::Size(20));
+        assert_eq!((factory.lines[0].name.as_str(), factory.lines[0].count, factory.lines[1].stations.len()), ("make", 0, 0));
+    }
+
+    #[test]
+    fn a_loop_is_as_many_of_each_worker_as_its_lines_have_places_for() {
+        let config = r#"{"stocks": [], "lines": [{"name": "product", "count": 1, "stations": [{"name": "triage", "worker": "pm"}, {"name": "specify", "worker": "pm"}]},
+            {"name": "production", "count": 4, "stations": [{"name": "build", "worker": "coder"}]}], "workers": [{"name": "pm"}, {"name": "coder"}, {"name": "manager"}]}"#;
+        let hands = hands(&settings(config).unwrap().factory);
+        assert_eq!(hands, BTreeMap::from([("coder".into(), 4), ("manager".into(), 1), ("pm".into(), 1)]));
     }
 
     #[test]
