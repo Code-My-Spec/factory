@@ -211,6 +211,7 @@ fn says(op: &Operation) -> String {
         says += &match demand {
             Demand::Own(name) => format!(", demands {name}"),
             Demand::Parts(name) => format!(", demands every part's {name}"),
+            Demand::Kit(name) => format!(", demands {name} of all it needs"),
         };
     }
     if !op.produces.is_empty() {

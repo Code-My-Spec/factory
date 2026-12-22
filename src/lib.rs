@@ -21,6 +21,8 @@ pub const ARRIVED: &str = "arrived";
 /// The verdict of a workflow that ended because a step ran past its limit, or the same failure came three times.
 pub const STUCK: &str = "stuck";
 pub const INSUFFICIENT: &str = "insufficient";
+/// The evidence that says which other travelers a workpiece cannot be started without: its kit.
+pub const NEEDS: &str = "needs";
 
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -131,6 +133,9 @@ pub enum Demand {
     Own(String),
     /// On the traveler of every part of the workpiece.
     Parts(String),
+    /// A full kit: on every traveler its own latest `needs` evidence points at, by key, with commas between.
+    /// One not in the factory is missing. With no `needs` it has all it needs.
+    Kit(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -370,6 +375,12 @@ pub struct Traveler {
 impl Traveler {
     pub fn has(&self, name: &str) -> bool {
         self.evidence.iter().any(|e| e.name == name)
+    }
+
+    /// The keys of its kit: what it cannot be started without.
+    pub fn needs(&self) -> Vec<&str> {
+        let said = self.evidence.iter().rev().find(|e| e.name == NEEDS).map_or("", |e| e.pointer.as_str());
+        said.split(',').map(str::trim).filter(|key| !key.is_empty()).collect()
     }
 
     /// What was recorded since it last came to rest at a station.
@@ -746,6 +757,7 @@ impl Factory {
         op.demands.iter().all(|demand| match demand {
             Demand::Own(name) => t.has(name),
             Demand::Parts(name) => parts.get(&t.key).is_some_and(|keys| keys.iter().all(|key| has(key, name))),
+            Demand::Kit(name) => t.needs().iter().all(|key| has(&key.to_string(), name)),
         })
     }
 

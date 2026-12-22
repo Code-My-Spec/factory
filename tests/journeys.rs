@@ -380,6 +380,30 @@ fn a_work_holds_its_line_while_it_waits_and_what_a_station_takes_as_one_run_is_o
 }
 
 #[test]
+fn a_work_is_not_let_into_stock_until_its_kit_is_full() {
+    let mut config = jira();
+    config.stocks.insert(0, "written".into());
+    config.routings[0].operations.insert(0, op("written", None));
+    config.routings[0].operations[1].demands = vec![Demand::Kit("shipped".into())];
+    let mut f = Factory::new(config).unwrap();
+    for key in ["feudal", "iron", "loose"] {
+        f.place("ticket", key, "written").unwrap();
+    }
+    let needs = |keys: &str| vec![Evidence::new(NEEDS, DONE).pointer(keys)];
+    f.record("feudal", None, needs("iron, bronze")).unwrap();
+    f.pull("loop", &[], &Outside);
+    assert_eq!((at(&f, "written"), at(&f, "backlog")), (vec!["feudal".to_string()], vec!["iron".to_string(), "loose".into()]));
+
+    // Iron ships. Bronze is nowhere in the factory, so it is still missing, until the kit is said again without it.
+    f.record("iron", None, vec![Evidence::new("shipped", DONE)]).unwrap();
+    f.pull("loop", &[], &Outside);
+    assert_eq!(at(&f, "written"), ["feudal"]);
+    f.record("feudal", None, needs("iron")).unwrap();
+    f.pull("loop", &[], &Outside);
+    assert_eq!(at(&f, "backlog"), ["feudal", "iron", "loose"]);
+}
+
+#[test]
 fn a_station_with_a_buffer_takes_that_many_with_no_worker_free() {
     let mut config = shop();
     config.lines[1].stations[0].buffer = Buffer::Size(2);
