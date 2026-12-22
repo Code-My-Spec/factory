@@ -106,7 +106,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
             let Ok(Message::Text(text)) = socket.read() else { continue };
             let frame: Value = serde_json::from_str(&text).unwrap();
             let response = match frame[3].as_str().unwrap() {
-                "event" => {
+                "event" | "floor" => {
                     told.lock().unwrap().push(frame[4].clone());
                     continue;
                 }
@@ -213,6 +213,14 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     ureq::post(&format!("{url}/travelers/lone/evidence")).send_json(json!({"evidence": [{"name": "boxed"}]})).unwrap();
     wait("lone reported done", || asked.lock().unwrap().iter().any(|a| a["done"] == json!(["lone"])));
     wait("lone no longer reported", || asked.lock().unwrap().last().is_some_and(|a| a["done"] == json!([])));
+
+    // The floor was said as it joined, and each piece as it changed: j waits for its box, and lone is off the floor.
+    let floor = told.lock().unwrap().iter().find(|e| !e["lines"].is_null()).cloned().unwrap();
+    assert_eq!(floor, json!({"plant": "laptop", "stocks": ["orders", "packed"], "pieces": [],
+        "lines": [{"name": "workshop", "count": 0, "stations": ["bench"], "takes": ["orders"], "leaves": ["packed"]}]}));
+    let piece = |key: &str| told.lock().unwrap().iter().rev().find(|e| e["traveler"]["key"] == key).unwrap()["piece"].clone();
+    wait("lone off the floor", || piece("lone").is_null());
+    assert_eq!((&piece("j")["station"], &piece("j")["state"]), (&json!("packed"), &json!("waiting")));
 
     // Every change was said on the channel too, and the plant asked only when it had news.
     assert!(told.lock().unwrap().iter().any(|e| e["traveler"]["key"] == "lone" && e["plant"] == "laptop"));

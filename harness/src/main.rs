@@ -22,8 +22,9 @@
 //!
 //! On the channel the plant pushes `take` with what it holds, what it has
 //! finished and that it wants another order, each time any of those change;
-//! the reply is `{order, cancelled}`. It pushes `event` for every change to a
-//! traveler. The server pushes `order` when there is something to take and
+//! the reply is `{order, cancelled}`. It pushes `floor` as it joins: its stocks, its lines, and the piece of
+//! work each traveler is. It pushes `event` for every change to a traveler, with the `piece` it is now, null
+//! once it is at the end of its routing. The server pushes `order` when there is something to take and
 //! `cancelled` with `keys`, `reorder` with `keys` for the order they are to be worked in, and `evidence` with a `key` and what someone outside said of that traveler.
 //!
 //! An order is a `kind`, a `key` and, where whoever ordered it said something, a `note`, kept on the traveler.
@@ -43,7 +44,7 @@
 //! `Bearer <token>` in `authorization`, bare in any other header.
 // shortcut: no sign-in, so it listens on this machine only; give it tokens before it listens anywhere else.
 
-use factory::{Config, Evidence, Factory, State, Traveler, DONE, HOLD};
+use factory::{Config, Evidence, Factory, Line, State, Traveler, DONE, HOLD};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -336,8 +337,10 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                         (joined, ask) = (true, true);
                         // A server that restarted has forgotten what waits on it: it is told again.
                         let app = lock();
-                        let waiting: Vec<Value> = app.factory.travelers.iter().filter_map(|t| Some((t, app.factory.waits(&t.key)?.name))).map(|(t, waits)| json!({ "event": "traveler", "plant": app.name, "at": now(), "traveler": t, "waits": waits })).collect();
+                        let floor = app.floor();
+                        let waiting: Vec<Value> = app.factory.travelers.iter().filter_map(|t| Some((t, app.factory.waits(&t.key)?.name))).map(|(t, waits)| json!({ "event": "traveler", "plant": app.name, "at": now(), "traveler": t, "waits": waits, "piece": app.piece(t) })).collect();
                         drop(app);
+                        push(&mut socket, topic, "floor", floor)?;
                         for event in waiting {
                             push(&mut socket, topic, "event", event)?;
                         }
@@ -552,6 +555,40 @@ impl App {
     }
 
     /// A traveler, with the step it is to be worked at now, if a run holds it.
+    /// Where a traveler is and what is happening to it, in short: `step` is the one being worked, `waits` the one that
+    /// waits on someone outside. None for one at the end of its routing.
+    fn piece(&self, t: &Traveler) -> Option<Value> {
+        let last = self.factory.config.routing(&t.kind, t.version).and_then(|r| r.operations.last());
+        if t.state == State::Finished && last.is_some_and(|op| op.at == t.station) {
+            return None;
+        }
+        let (step, waits) = (self.factory.step(&t.key).map(|s| s.name), self.factory.waits(&t.key).map(|s| s.name));
+        Some(json!({ "key": t.key, "kind": t.kind, "station": t.station, "state": t.state, "position": t.position, "step": step, "waits": waits, "needs": t.needs() }))
+    }
+
+    /// The shop floor, for whoever shows it: the stocks, the lines with what each takes from and leaves its work in,
+    /// and every piece of work on them.
+    fn floor(&self) -> Value {
+        let config = &self.factory.config;
+        let next_to = |line: &Line, before: bool| -> Vec<&String> {
+            let on = |at: &str| line.stations.iter().any(|s| s.name == at);
+            let beside = |stock: &&String| {
+                config.routings.iter().flat_map(|r| r.operations.windows(2)).any(|pair| match pair {
+                    [a, b] if before => a.at == **stock && on(&b.at),
+                    [a, b] => on(&a.at) && b.at == **stock,
+                    _ => false,
+                })
+            };
+            config.stocks.iter().filter(beside).collect()
+        };
+        let lines: Vec<Value> = config
+            .lines
+            .iter()
+            .map(|line| json!({ "name": line.name, "count": line.count, "stations": line.stations.iter().map(|s| &s.name).collect::<Vec<_>>(), "takes": next_to(line, true), "leaves": next_to(line, false) }))
+            .collect();
+        json!({ "plant": self.name, "stocks": config.stocks, "lines": lines, "pieces": self.factory.travelers.iter().filter_map(|t| self.piece(t)).collect::<Vec<_>>() })
+    }
+
     fn view(&self, traveler: &Traveler) -> Value {
         json!({ "traveler": traveler, "step": self.factory.step(&traveler.key) })
     }
@@ -644,7 +681,7 @@ impl App {
                     .map_err(|e| format!("not saved: {e}"))?;
                 // Whoever listens is told the step a parked traveler waits at, so the one it waits on can be asked.
                 let waits = self.factory.waits(&traveler.key).map(|step| step.name);
-                self.say(json!({ "event": "traveler", "plant": self.name, "at": at, "traveler": traveler, "waits": waits }));
+                self.say(json!({ "event": "traveler", "plant": self.name, "at": at, "traveler": traveler, "waits": waits, "piece": self.piece(traveler) }));
             }
         }
         Ok(())
