@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_is_as_many_of_each_worker_as_its_lines_have_places_for() {
+    fn a_loop_is_one_of_each_worker_for_each_line_it_works_on() {
         let config = r#"{"stocks": [], "lines": [{"name": "product", "count": 1, "stations": [{"name": "triage", "worker": "pm"}, {"name": "specify", "worker": "pm"}]},
             {"name": "production", "count": 4, "stations": [{"name": "build", "worker": "coder"}]}], "workers": [{"name": "pm"}, {"name": "coder"}, {"name": "manager"}]}"#;
         let hands = hands(&serde_json::from_str::<Settings>(config).unwrap().factory);

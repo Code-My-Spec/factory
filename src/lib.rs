@@ -513,7 +513,7 @@ impl Factory {
                 feed.sort_by_key(|&(i, _)| (std::cmp::Reverse(on(&self.travelers[i].station)), rank(&self.travelers[i])));
                 for (i, to) in feed {
                     let carried = on(&self.travelers[i].station).is_some();
-                    if self.room(&to, free) > 0 && (carried || self.wanted(i) && (line.count == 0 || self.carries(line, false) < line.count)) {
+                    if self.room(&to, free) > 0 && (carried || self.wanted(i) && (line.count == 0 || self.carries(line) < line.count)) {
                         // Why it was sent back to stock goes with it onto the line.
                         let sent = self.travelers[i].evidence.last().filter(|e| e.name == ARRIVED).cloned().unwrap_or_default();
                         self.move_to(i, &to, &sent.verdict, &sent.note);
@@ -527,13 +527,12 @@ impl Factory {
         }
 
         // What came onto a line is given the first of them with no work.
-        for line in lines.iter().filter(|line| line.count > 0) {
-            let mut on: Vec<usize> = (0..self.travelers.len()).filter(|&i| line.stations.iter().any(|s| s.name == self.travelers[i].station)).collect();
-            on.sort_by_key(|&i| self.travelers[i].position);
-            for &i in &on {
-                if self.travelers[i].line == 0 {
-                    self.travelers[i].line = (1..=line.count).find(|n| on.iter().all(|&other| self.travelers[other].line != *n)).unwrap_or(0);
-                }
+        for line in &lines {
+            let mut on: Vec<&mut Traveler> = self.travelers.iter_mut().filter(|t| line.stations.iter().any(|s| s.name == t.station)).collect();
+            let mut free: Vec<usize> = (1..=line.count).rev().filter(|n| on.iter().all(|t| t.line != *n)).collect();
+            on.sort_by_key(|t| t.position);
+            for t in on.into_iter().filter(|t| t.line == 0) {
+                t.line = free.pop().unwrap_or(0);
             }
         }
 
@@ -543,12 +542,9 @@ impl Factory {
             waiting.sort_by_key(|&i| self.travelers[i].position);
             let mut left = count;
             for i in waiting {
-                let line = self.config.line(&self.travelers[i].station);
-                if left == 0 || line.is_some_and(|line| line.count > 0 && self.carries(line, true) >= line.count) {
-                    continue;
-                }
+                let t = &self.travelers[i];
                 // Sent back from hold when every such line has a work, it waits for one.
-                if line.is_some_and(|line| line.count > 0) && self.travelers[i].line == 0 {
+                if left == 0 || t.line == 0 && self.config.line(&t.station).is_some_and(|line| line.count > 0) {
                     continue;
                 }
                 left -= 1;
@@ -783,11 +779,11 @@ impl Factory {
         }
     }
 
-    // How many works are on `line`, or only those being worked. One at the end of its routing has left it.
-    fn carries(&self, line: &Line, worked: bool) -> usize {
+    // How many works are on `line`. One at the end of its routing has left it.
+    fn carries(&self, line: &Line) -> usize {
         let last = |t: &Traveler| t.state == State::Finished && self.operations(t).last().is_some_and(|op| op.at == t.station);
         let on = |t: &Traveler| line.stations.iter().any(|s| s.name == t.station) && !last(t);
-        self.travelers.iter().filter(|t| on(t) && (!worked || t.state == State::Working)).count()
+        self.travelers.iter().filter(|t| on(t)).count()
     }
 
     // How many more travelers `station` takes: as many as its worker is free for, past those already waiting there.
@@ -814,11 +810,9 @@ impl Factory {
     fn move_to(&mut self, i: usize, station: &str, why: &str, note: &str) {
         let state = self.rest(i, station);
         let line = |station: &str| self.config.line(station).map(|line| &line.name);
-        let leaves = line(station) != line(&self.travelers[i].station);
+        let stays = line(station) == line(&self.travelers[i].station);
         let t = &mut self.travelers[i];
-        if leaves {
-            t.line = 0;
-        }
+        t.line *= usize::from(stays);
         // Hold remembers where it was taken off; anywhere else forgets.
         t.held_from = match (station, t.station.as_str()) {
             (HOLD, HOLD) => t.held_from.take(),
