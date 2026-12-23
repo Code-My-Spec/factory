@@ -141,6 +141,10 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
             if frame[3] == "send" {
                 // The order the works are to be taken in; the plant has nothing called `gone`.
                 socket.send(Message::text(json!([null, null, "plant:demo", "reorder", {"keys": ["gone", "j", "lone"]}]).to_string())).unwrap();
+                // The numbers its owner sets, then some with a line it does not have: none of those are taken.
+                for numbers in [json!({"minimum": {"orders": 3}, "places": {"workshop": 2}}), json!({"places": {"workshop": 9, "nowhere": 1}})] {
+                    socket.send(Message::text(json!([null, null, "plant:demo", "numbers", numbers]).to_string())).unwrap();
+                }
                 let mut kept = frame[4].clone();
                 kept["id"] = json!(format!("m-{sent}"));
                 // Pushed twice, as at a second join before it was read: it is handled once.
@@ -239,6 +243,12 @@ fn a_plant_takes_its_orders_from_the_book_and_drops_one_that_is_cancelled() {
     // The book puts the wheel it holds in a new order, and the plant follows with no restart.
     let position = |key: &str| get(&format!("{url}/travelers/{key}")).and_then(|t| t["traveler"]["position"].as_u64());
     wait("j ahead of lone", || position("j") < position("lone"));
+
+    // It goes by the numbers its owner sets from then on, and says its floor again each time.
+    let floors = || told.lock().unwrap().iter().filter(|e| !e["lines"].is_null()).map(|f| json!([f["minimum"], f["lines"][0]["count"]])).collect::<Vec<_>>();
+    wait("two more floors", || floors().len() == 3);
+    assert_eq!(floors()[1..], [json!([{"orders": 3}, 2]), json!([{"orders": 3}, 2])]);
+    assert_eq!(get(&format!("{url}/config")).unwrap()["factory"]["lines"][0]["count"], 2);
 
     // The book cancels the bike: the plant drops it, and says so.
     *cancel.lock().unwrap() = true;

@@ -364,6 +364,17 @@ fn channel(app: &Mutex<App>, url: &str, auth: Option<(&str, String)>, topic: &st
                     "order" => (asked, ask) = (None, true),
                     "cancelled" => lock().told(&json!({}), &json!({ "cancelled": payload["keys"] }))?,
                     "reorder" => lock().reorder(&payload["keys"])?,
+                    // What the plant's floor is now is said back either way, so whoever asked sees what they got.
+                    "numbers" => {
+                        let floor = {
+                            let mut app = lock();
+                            if let Err(why) = app.numbers(payload) {
+                                eprintln!("orders: numbers not taken: {why}");
+                            }
+                            app.floor()
+                        };
+                        push(&mut socket, topic, "floor", floor)?;
+                    }
                     "evidence" => lock().heard(payload)?,
                     "message" => lock().received(payload),
                     "phx_error" | "phx_close" => return Err(format!("the server closed {topic}")),
@@ -621,6 +632,20 @@ impl App {
         Ok(json!({ "plant": self.name, "want": true, "holding": holding, "done": done, "makes": makes }))
     }
 
+    /// The numbers of the line that its owner sets: `minimum`, how many each stock is kept filled to, and `places`, how
+    /// many works each line carries at once. Those given are changed, all of them or none.
+    fn numbers(&mut self, said: &Value) -> Result<(), String> {
+        let given = |of: &str| serde_json::from_value::<Option<BTreeMap<String, usize>>>(said[of].clone()).map(Option::unwrap_or_default).map_err(|e| format!("{of}: {e}"));
+        let mut config = self.factory.config.clone();
+        config.minimum.extend(given("minimum")?);
+        for (name, count) in given("places")? {
+            config.lines.iter_mut().find(|line| line.name == name).ok_or(format!("{name} is not a line here"))?.count = count;
+        }
+        config.validate()?;
+        self.factory.config = config;
+        Ok(())
+    }
+
     /// The order works are to be taken in, first to last: `keys` the plant does not have are passed over.
     fn reorder(&mut self, keys: &Value) -> Result<(), String> {
         let keys: Vec<String> = serde_json::from_value(keys.clone()).map_err(|e| format!("keys: {e}"))?;
@@ -787,7 +812,7 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>, until: &str) -> R
         return Err("the factory has no perform command, so there is nothing a loop can do".into());
     }
     let factory: Config = serde_json::from_value(config["factory"].clone()).map_err(|e| format!("{url}/config: {e}"))?;
-    let free = if free.is_empty() { hands(&factory) } else { free.clone() };
+    let given = free;
     // How many travelers this loop is working, by the worker they were claimed for.
     let busy = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     // The runs this process is working, said at each pull.
@@ -806,6 +831,11 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>, until: &str) -> R
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
+        // Asked each time: its owner may give a line more places while it runs.
+        let free = match given.is_empty() {
+            true => ureq::get(&format!("{url}/config")).call().ok().and_then(|said| said.into_json::<Value>().ok()).and_then(|said| serde_json::from_value(said["factory"].clone()).ok()).map_or_else(|| hands(&factory), |now| hands(&now)),
+            false => given.clone(),
+        };
         let left: BTreeMap<&String, usize> = {
             let busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
             free.iter().map(|(worker, n)| (worker, n.saturating_sub(*busy.get(worker).unwrap_or(&0)))).collect()
