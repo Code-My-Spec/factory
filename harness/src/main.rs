@@ -756,12 +756,18 @@ impl App {
 
 // ---- work
 
+/// A factory that is not there is waited for, a minute: it is started again when its package is replaced, and what a
+/// long step found must not be lost to that.
 fn post(url: &str, body: Value) -> Result<Value, String> {
-    match ureq::post(url).send_json(body) {
-        Ok(response) => response.into_json().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(_, response)) => Err(response.into_string().unwrap_or_default()),
-        Err(why) => Err(why.to_string()),
+    for _ in 0..60 {
+        match ureq::post(url).send_json(&body) {
+            Ok(response) => return response.into_json().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(_, response)) => return Err(response.into_string().unwrap_or_default()),
+            Err(ureq::Error::Transport(why)) if why.kind() == ureq::ErrorKind::ConnectionFailed => std::thread::sleep(Duration::from_secs(1)),
+            Err(why) => return Err(why.to_string()),
+        }
     }
+    Err(format!("{url}: nothing answers there"))
 }
 
 /// Every worker, as many as the lines it works on have places for; one of each that is on none, or on a line
