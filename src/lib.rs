@@ -72,8 +72,8 @@ pub struct Station {
     pub worker: String,
 }
 
-/// Stations a work goes through without being set down. A work holds its place
-/// on the line until it leaves it, also while it waits: to let the line go on,
+/// Stations a work goes through without being set down. A line carries one work,
+/// and holds it until it leaves, also while it waits: to let the line go on,
 /// end it there and let the next line take from a stock.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -339,6 +339,10 @@ pub struct Traveler {
     pub position: usize,
     pub run: Option<String>,
     pub held_from: Option<String>,
+    /// Which of the lines of its name it is on, from 1: the third production line is 3. Its own until it leaves the
+    /// line, so each line can keep a workshop that work comes to. 0 on none, and where there is no limit to them.
+    #[cfg_attr(feature = "json", serde(default))]
+    pub line: usize,
     /// Its step waits on someone outside: no worker claims it until evidence is recorded on it.
     #[cfg_attr(feature = "json", serde(default))]
     pub parked: bool,
@@ -467,6 +471,7 @@ impl Factory {
                     position: self.travelers.iter().map(|t| t.position).max().unwrap_or(0) + 1,
                     run: None,
                     held_from: None,
+                    line: 0,
                     parked: false,
                     waits_at: String::new(),
                     note: None,
@@ -481,7 +486,7 @@ impl Factory {
 
     /// The one rule. What stands to be ordered is ordered. Until nothing more moves, each stock takes what is
     /// finished for it, then each line, back to front, moves on what it
-    /// carries and, where it has a place and the stock it fills is below its
+    /// carries and, where one of it is free and the stock it fills is below its
     /// minimum, takes the next finished traveler whose kit is full: from the
     /// stock named first, lowest position first.
     /// Then each free worker claims the lowest-position waiting travelers at
@@ -521,6 +526,17 @@ impl Factory {
             }
         }
 
+        // What came onto a line is given the first of them with no work.
+        for line in lines.iter().filter(|line| line.count > 0) {
+            let mut on: Vec<usize> = (0..self.travelers.len()).filter(|&i| line.stations.iter().any(|s| s.name == self.travelers[i].station)).collect();
+            on.sort_by_key(|&i| self.travelers[i].position);
+            for &i in &on {
+                if self.travelers[i].line == 0 {
+                    self.travelers[i].line = (1..=line.count).find(|n| on.iter().all(|&other| self.travelers[other].line != *n)).unwrap_or(0);
+                }
+            }
+        }
+
         let mut claimed = vec![];
         for &(worker, count) in free {
             let mut waiting: Vec<usize> = (0..self.travelers.len()).filter(|&i| self.claimable(i, worker)).collect();
@@ -529,6 +545,10 @@ impl Factory {
             for i in waiting {
                 let line = self.config.line(&self.travelers[i].station);
                 if left == 0 || line.is_some_and(|line| line.count > 0 && self.carries(line, true) >= line.count) {
+                    continue;
+                }
+                // Sent back from hold when every such line has a work, it waits for one.
+                if line.is_some_and(|line| line.count > 0) && self.travelers[i].line == 0 {
                     continue;
                 }
                 left -= 1;
@@ -771,7 +791,7 @@ impl Factory {
     }
 
     // How many more travelers `station` takes: as many as its worker is free for, past those already waiting there.
-    // One parked waits on someone outside, not on a worker: it takes no worker's place.
+    // One parked waits on someone outside, not on a worker: it takes no worker's time.
     fn room(&self, station: &str, free: &[(&str, usize)]) -> usize {
         let Some(s) = self.config.station(station) else { return 0 };
         let here = self.travelers.iter().filter(|t| t.station == s.name && t.state == State::Waiting && !t.parked).count();
@@ -793,7 +813,12 @@ impl Factory {
     #[expect(clippy::indexing_slicing, reason = "traveler indices come from position() or 0..len, and no call shrinks travelers")]
     fn move_to(&mut self, i: usize, station: &str, why: &str, note: &str) {
         let state = self.rest(i, station);
+        let line = |station: &str| self.config.line(station).map(|line| &line.name);
+        let leaves = line(station) != line(&self.travelers[i].station);
         let t = &mut self.travelers[i];
+        if leaves {
+            t.line = 0;
+        }
         // Hold remembers where it was taken off; anywhere else forgets.
         t.held_from = match (station, t.station.as_str()) {
             (HOLD, HOLD) => t.held_from.take(),

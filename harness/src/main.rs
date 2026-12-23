@@ -17,8 +17,8 @@
 //! limited by how many of each line there are, and the rest waits in stock.
 //! Its port is written to `<db>.port`.
 //!
-//! `work` with no `--free` is every worker of the factory, as many as its lines
-//! have places for. `--free` names the workers this loop is, and how many.
+//! `work` with no `--free` is every worker of the factory, one for each line it
+//! works on. `--free` names the workers this loop is, and how many.
 //! With `--until`, it takes nothing more once that file exists, and ends when the steps it is on are done:
 //! touch the file to replace a busy loop without losing a step.
 //!
@@ -632,13 +632,13 @@ impl App {
         Ok(json!({ "plant": self.name, "want": true, "holding": holding, "done": done, "makes": makes }))
     }
 
-    /// The numbers of the line that its owner sets: `minimum`, how many each stock is kept filled to, and `places`, how
-    /// many works each line carries at once. Those given are changed, all of them or none.
+    /// The numbers of the line that its owner sets: `minimum`, how many each stock is kept filled to, and `lines`, how
+    /// many there are of each line. Those given are changed, all of them or none.
     fn numbers(&mut self, said: &Value) -> Result<(), String> {
         let given = |of: &str| serde_json::from_value::<Option<BTreeMap<String, usize>>>(said[of].clone()).map(Option::unwrap_or_default).map_err(|e| format!("{of}: {e}"));
         let mut config = self.factory.config.clone();
         config.minimum.extend(given("minimum")?);
-        for (name, count) in given("places")? {
+        for (name, count) in given("lines")? {
             config.lines.iter_mut().find(|line| line.name == name).ok_or(format!("{name} is not a line here"))?.count = count;
         }
         config.validate()?;
@@ -795,11 +795,11 @@ fn post(url: &str, body: Value) -> Result<Value, String> {
     Err(format!("{url}: nothing answers there"))
 }
 
-/// Every worker, as many as the lines it works on have places for; one of each that is on none, or on a line
+/// Every worker, one for each line it works on; one of each that is on none, or on a line
 /// with no limit.
 fn hands(config: &Config) -> BTreeMap<String, usize> {
-    let places = |name: &str| config.lines.iter().filter(|line| line.stations.iter().any(|s| s.worker == name)).map(|line| line.count).sum::<usize>();
-    config.workers.iter().map(|worker| (worker.name.clone(), places(&worker.name).max(1))).collect()
+    let lines = |name: &str| config.lines.iter().filter(|line| line.stations.iter().any(|s| s.worker == name)).map(|line| line.count).sum::<usize>();
+    config.workers.iter().map(|worker| (worker.name.clone(), lines(&worker.name).max(1))).collect()
 }
 
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
@@ -831,7 +831,7 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>, until: &str) -> R
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
-        // Asked each time: its owner may give a line more places while it runs.
+        // Asked each time: its owner may add a line while it runs.
         let free = match given.is_empty() {
             true => ureq::get(&format!("{url}/config")).call().ok().and_then(|said| said.into_json::<Value>().ok()).and_then(|said| serde_json::from_value(said["factory"].clone()).ok()).map_or_else(|| hands(&factory), |now| hands(&now)),
             false => given.clone(),

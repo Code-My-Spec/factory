@@ -77,7 +77,7 @@ To build software with GitHub Spec Kit on the factory, see [factory-spec-kit](ht
 | Word | What it means |
 |---|---|
 | **Station** | A place where work is done. |
-| **Line** | Stations a piece of work goes through without being set down. How many of a line there are is how much is worked at once. A piece holds its line until it leaves it, even while it waits. |
+| **Line** | Stations a piece of work goes through without being set down. Each line carries one piece, so how many there are of it is how much is worked at once. A piece holds its line until it leaves it, even while it waits. The step is told which one it is on, so each line can keep a workshop of its own. |
 | **Stock** | An ordered list of work waiting between lines. A free line takes the top. One fed by two stocks takes from the one named first. |
 | **Minimum** | How much ready work a stock is kept filled to. The line before it stops once that much is there or on its way, and starts again when some is taken. Work pulled in by hand goes on regardless. |
 | **Standing order** | Work the factory orders itself: one of a kind, when the same evidence has come out the same way so many times running. No other is ordered while one is open. |

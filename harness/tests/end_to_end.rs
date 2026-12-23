@@ -142,7 +142,7 @@ fn book(asked: Arc<Mutex<Vec<Value>>>, told: Arc<Mutex<Vec<Value>>>, cancel: Arc
                 // The order the works are to be taken in; the plant has nothing called `gone`.
                 socket.send(Message::text(json!([null, null, "plant:demo", "reorder", {"keys": ["gone", "j", "lone"]}]).to_string())).unwrap();
                 // The numbers its owner sets, then some with a line it does not have: none of those are taken.
-                for numbers in [json!({"minimum": {"orders": 3}, "places": {"workshop": 2}}), json!({"places": {"workshop": 9, "nowhere": 1}})] {
+                for numbers in [json!({"minimum": {"orders": 3}, "lines": {"workshop": 2}}), json!({"lines": {"workshop": 9, "nowhere": 1}})] {
                     socket.send(Message::text(json!([null, null, "plant:demo", "numbers", numbers]).to_string())).unwrap();
                 }
                 let mut kept = frame[4].clone();

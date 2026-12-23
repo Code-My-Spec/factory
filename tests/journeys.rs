@@ -591,3 +591,47 @@ fn a_standing_order_is_issued_when_the_same_evidence_has_come_out_the_same_way_s
         assert!(Config { standing: vec![wrong], ..config.clone() }.validate().unwrap_err().contains("standing order"));
     }
 }
+
+#[test]
+fn a_work_keeps_the_line_it_is_on_until_it_leaves_it() {
+    let step = |name: &str| workflow(name, vec![Step { name: name.into(), ..Step::default() }]);
+    let config = Config {
+        stocks: vec!["ready".into(), "done".into()],
+        lines: vec![line("shop", 2, vec![station("bench", "dev"), station("paint", "dev")])],
+        workers: vec![worker("dev", false)],
+        workflows: vec![step("make"), step("paint")],
+        routings: vec![routing("bike", 1, vec![op("ready", None), op("bench", Some("make")), op("paint", Some("paint")), op("done", None)])],
+        ..Config::default()
+    };
+    let mut f = Factory::new(config).unwrap();
+    for key in ["a", "b", "c", "d"] {
+        f.place("bike", key, "ready").unwrap();
+    }
+    let on = |f: &Factory, key: &str| f.get(key).unwrap().line;
+    let runs = f.pull("loop", &[("dev", 2)]);
+    assert_eq!([on(&f, "a"), on(&f, "b"), on(&f, "c")], [1, 2, 0]);
+
+    // From station to station on the line, and given back by a worker that went away, it is where it was.
+    say(&mut f, "a", &runs[0].1, "make", DONE);
+    f.release("b", &runs[1].1).unwrap();
+    let runs = f.pull("loop", &[("dev", 2)]);
+    assert_eq!((f.get("a").unwrap().station.as_str(), on(&f, "a"), on(&f, "b")), ("paint", 1, 2));
+
+    // Done, or held, it leaves its line to the next.
+    let run = |key: &str| runs.iter().find(|(k, _)| k == key).unwrap().1.clone();
+    say(&mut f, "a", &run("a"), "paint", DONE);
+    f.record("b", Some(&run("b")), vec![Evidence::new("make", "broken")]).unwrap();
+    assert_eq!(f.get("b").unwrap().station, HOLD);
+    let next = f.pull("loop", &[("dev", 2)]);
+    assert_eq!([on(&f, "a"), on(&f, "b"), on(&f, "c"), on(&f, "d")], [0, 0, 1, 2]);
+
+    // Sent back when both lines have a work, one of them parked, it waits for a line.
+    f.park("c", &next[0].1).unwrap();
+    f.place("bike", "b", "bench").unwrap();
+    assert!(f.pull("loop", &[("dev", 2)]).is_empty());
+    say(&mut f, "d", &next[1].1, "make", DONE);
+    let painting = f.pull("loop", &[("dev", 2)]);
+    assert_eq!((painting.len(), painting[0].0.as_str()), (1, "d"));
+    say(&mut f, "d", &painting[0].1, "paint", DONE);
+    assert_eq!((f.pull("loop", &[("dev", 2)])[0].0.as_str(), on(&f, "b")), ("b", 2));
+}
