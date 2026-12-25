@@ -477,6 +477,37 @@ fn a_loop_told_to_end_finishes_the_step_it_is_on_and_the_next_loop_goes_on_from_
 }
 
 #[test]
+fn a_step_is_stopped_once_its_work_is_sent_elsewhere_and_not_before() {
+    let dir = std::env::temp_dir().join(format!("harness-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(example(&dir, "http://127.0.0.1:9/none")).unwrap()).unwrap();
+    // The first cut never ends by itself within the test.
+    let (perform, cutting) = (dir.join("perform.sh"), dir.join("cutting"));
+    std::fs::write(&perform, format!("#!/bin/sh\n[ \"$FACTORY_STEP\" = cut ] && [ ! -e '{0}' ] && touch '{0}' && sleep 300\nexec sh \"{1}/example/perform.sh\"\n", cutting.display(), env!("CARGO_MANIFEST_DIR"))).unwrap();
+    config["hooks"]["perform"] = json!(["sh", perform]);
+    std::fs::write(dir.join("factory.json"), config.to_string()).unwrap();
+    let port = free_port().to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let _serve = harness(&["serve", dir.join("factory.json").to_str().unwrap(), "--db", dir.join("factory.db").to_str().unwrap(), "--port", &port]);
+    until(&format!("{url}/config"), |_| true);
+    let _work = harness(&["work", "--url", &url, "--name", "one"]);
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "wheel", "key": "w", "station": "orders"})).unwrap();
+    wait("the cut started", || cutting.exists());
+
+    // Asked whether the work is still its own, the step goes on: the work is.
+    std::thread::sleep(Duration::from_secs(17));
+    assert!(at("bench", "working")(&get(&format!("{url}/travelers/w")).unwrap()));
+
+    // Sent back to the orders, the wheel is made again from there: the worker's one hand is free only once the cut is stopped.
+    ureq::post(&format!("{url}/travelers")).send_json(json!({"kind": "wheel", "key": "w", "station": "orders"})).unwrap();
+    let started = Instant::now();
+    while !get(&format!("{url}/travelers/w")).is_some_and(|w| at("packed", "waiting")(&w)) {
+        assert!(started.elapsed() < Duration::from_secs(40), "the cut was never stopped");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn a_worker_asks_another_by_message_and_finishes_its_work_when_it_is_answered() {
     let dir = std::env::temp_dir().join(format!("harness-messages-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

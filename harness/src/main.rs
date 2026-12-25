@@ -122,13 +122,17 @@ fn signed_in_to(url: String, state_dir: &str) -> Result<(), String> {
     SERVER.set((url, state_dir.to_string())).map_err(|(url, _)| format!("{url}: this plant is already given a server"))
 }
 
+// How often a running step asks whether its work is still its own.
+const ASKED_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+
 // One command is started at a time: on a Mac a pipe is made, then marked not to be inherited, and a command
 // started in between by another thread keeps this one's input open, so it never sees its input end.
 static STARTING: Mutex<()> = Mutex::new(());
 
-// Runs a hook: `input` on its standard input, its standard output read as JSON.
+// Runs a hook: `input` on its standard input, its standard output read as JSON. It is stopped once `gone` says
+// nobody wants its answer any more.
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
-fn run(command: &[String], input: &Value) -> Result<Value, String> {
+fn run(command: &[String], input: &Value, gone: &dyn Fn() -> bool) -> Result<Value, String> {
     let (name, args) = command.split_first().ok_or("no command is configured")?;
     let mut child = Command::new(name);
     // A signed-in plant's hooks may call its server as the plant: FACTORY_SERVER, and FACTORY_TOKEN, fresh each run.
@@ -161,9 +165,20 @@ fn run(command: &[String], input: &Value) -> Result<Value, String> {
     let pid = child.id();
     let (done, ended) = mpsc::channel();
     std::thread::spawn(move || done.send(child.wait_with_output()));
-    let Ok(out) = ended.recv_timeout(Duration::from_secs(secs.unwrap_or(u64::from(u32::MAX)))) else {
-        end(pid);
-        return Err(format!("{name} ran past its {} seconds and was stopped", secs.unwrap_or_default()));
+    let (started, limit) = (std::time::Instant::now(), Duration::from_secs(secs.unwrap_or(u64::from(u32::MAX))));
+    let out = loop {
+        match ended.recv_timeout(limit.saturating_sub(started.elapsed()).min(ASKED_EVERY)) {
+            Ok(out) => break out,
+            Err(_) if started.elapsed() >= limit => {
+                end(pid);
+                return Err(format!("{name} ran past its {} seconds and was stopped", secs.unwrap_or_default()));
+            }
+            Err(_) if gone() => {
+                end(pid);
+                return Err(format!("{name} was stopped: its work is no longer at this step"));
+            }
+            Err(_) => {}
+        }
     };
     let out = out.map_err(|e| format!("{name}: {e}"))?;
     if !out.status.success() {
@@ -888,7 +903,7 @@ fn work(url: &str, name: &str, free: &BTreeMap<String, usize>, until: &str) -> R
 #[expect(clippy::indexing_slicing, reason = "serde_json lookups by key give Null for a missing key, never panic")]
 fn read(url: &str, hooks: &Commands, given: &Value) {
     let message = &given["message"];
-    let said = match run(&hooks.message, given) {
+    let said = match run(&hooks.message, given, &|| false) {
         Ok(said) => said,
         // Left unread: it is given again after the timeout.
         Err(why) => return eprintln!("message {}: {why}", message["id"]),
@@ -942,14 +957,16 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value, until: Option<&Path>) {
         // Said so a person watching the loop can tell it is working.
         eprintln!("{key}: {} started", name.as_str().unwrap_or_default());
         // A command that cannot be run, or fails, is an exception: nothing routes it, so the traveler goes to hold.
-        let mut said = run_hook(&hooks.perform, &claim);
+        // Seen live: a work sent back to its interview left its build step running for an hour, on the line the next work waited for.
+        let gone = || ureq::get(&at).call().ok().and_then(|now| now.into_json::<Value>().ok()).is_some_and(|now| now["traveler"]["run"] != run);
+        let mut said = run_hook(&hooks.perform, &claim, &gone);
         // An error is tried again as often as the step says, after a longer wait each time: most are a rate limit or the network.
         for again in 1..=claim["step"]["retries"].as_u64().unwrap_or(0) {
-            if said["verdict"] != "error" {
+            if said["verdict"] != "error" || gone() {
                 break;
             }
             std::thread::sleep(Duration::from_secs(30 * again));
-            said = run_hook(&hooks.perform, &claim);
+            said = run_hook(&hooks.perform, &claim, &gone);
         }
         let mut evidence = said["evidence"].as_array().cloned().unwrap_or_default();
         if said["verdict"].is_null() {
@@ -968,7 +985,7 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value, until: Option<&Path>) {
         eprintln!("{key}: {} {}", name.as_str().unwrap_or_default(), said["verdict"].as_str().unwrap_or_default());
         evidence.push(json!({ "name": name, "verdict": said["verdict"], "note": said["note"].as_str().unwrap_or_default(), "pointer": said["pointer"].as_str().unwrap_or_default() }));
         if !hooks.check.is_empty() {
-            let judged = run_hook(&hooks.check, &json!({ "step": claim["step"], "traveler": claim["traveler"], "evidence": evidence }));
+            let judged = run_hook(&hooks.check, &json!({ "step": claim["step"], "traveler": claim["traveler"], "evidence": evidence }), &|| false);
             if judged["verdict"].as_str().is_some_and(|verdict| verdict != DONE) {
                 evidence.push(json!({ "name": name, "verdict": judged["verdict"], "note": judged["note"].as_str().unwrap_or_default() }));
             }
@@ -986,8 +1003,8 @@ fn travel(url: &str, hooks: &Commands, mut claim: Value, until: Option<&Path>) {
     }
 }
 
-fn run_hook(command: &[String], input: &Value) -> Value {
-    run(command, input).unwrap_or_else(|why| json!({ "verdict": "error", "note": why }))
+fn run_hook(command: &[String], input: &Value, gone: &dyn Fn() -> bool) -> Value {
+    run(command, input, gone).unwrap_or_else(|why| json!({ "verdict": "error", "note": why }))
 }
 
 #[cfg(test)]
@@ -998,11 +1015,16 @@ mod tests {
     fn a_command_past_its_step_s_deadline_is_stopped_with_what_it_started() {
         let command = ["sh".to_string(), "-c".into(), "sleep 30 & echo $! >&2; wait".into()];
         let started = std::time::Instant::now();
-        let why = run(&command, &json!({ "step": { "name": "slow", "timeout": 1 } })).unwrap_err();
+        let why = run(&command, &json!({ "step": { "name": "slow", "timeout": 1 } }), &|| false).unwrap_err();
         assert!(why.contains("ran past its 1 seconds"), "{why}");
         assert!(started.elapsed() < Duration::from_secs(10));
         // No deadline, no stop.
-        assert_eq!(run(&["true".to_string()], &json!({ "step": { "name": "quick" } })).unwrap(), json!({}));
+        assert_eq!(run(&["true".to_string()], &json!({ "step": { "name": "quick" } }), &|| false).unwrap(), json!({}));
+        // A step whose work has left it is stopped too, deadline or none.
+        let started = std::time::Instant::now();
+        let why = run(&command, &json!({ "step": { "name": "left" } }), &|| true).unwrap_err();
+        assert!(why.contains("its work is no longer at this step"), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -1035,7 +1057,7 @@ mod tests {
                     let script = if n % 2 == 0 { "cat >/dev/null" } else { "sleep 5" };
                     together.wait();
                     let started = std::time::Instant::now();
-                    run(&["sh".to_string(), "-c".into(), script.into()], &json!({})).unwrap();
+                    run(&["sh".to_string(), "-c".into(), script.into()], &json!({}), &|| false).unwrap();
                     if n % 2 == 0 { started.elapsed() } else { Duration::ZERO }
                 })
             })
